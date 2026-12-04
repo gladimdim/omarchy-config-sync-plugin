@@ -471,6 +471,7 @@ function buildHiddenItems(theme, shortcuts, bundles, files, allFiles, hiddenMap,
     var row = reviewItem(kind, id, label, summary, status, typeLabel, both, count, true)
     row.removal = !!removal
     out.push(row)
+    return row
   }
 
   var tList = theme || []
@@ -478,7 +479,8 @@ function buildHiddenItems(theme, shortcuts, bundles, files, allFiles, hiddenMap,
     var t = tList[ti]
     var tid = t.id || "selected"
     if (isItemHidden("t", tid, hiddenMap, t)) {
-      addHidden("t", tid, t.display || t.slug, t.slug, t.status, "Theme", t.status === "both", 0)
+      var themeRow = addHidden("t", tid, t.display || t.slug, t.slug, t.status, "Theme", t.status === "both", 0)
+      if (themeRow) withDiff(themeRow, t)
     }
   }
 
@@ -497,7 +499,12 @@ function buildHiddenItems(theme, shortcuts, bundles, files, allFiles, hiddenMap,
       var typeLabel = b.kind === "plugin" ? "Plugin" : "Folder"
       var n = Number(b.changed_count || (b.files ? b.files.length : 0) || 0)
       var sum = b.summary || (n + (n === 1 ? " file" : " files"))
-      addHidden("g", b.id, b.name || b.plugin_id || b.id, sum, b.status, typeLabel, b.status === "both", n, b.removal)
+      var bundleRow = addHidden("g", b.id, b.name || b.plugin_id || b.id, sum, b.status, typeLabel, b.status === "both", n, b.removal)
+      // Same diff as the visible row: loaded on demand with bundle-diff.
+      if (bundleRow) {
+        bundleRow.lazyDiff = true
+        bundleRow.effect = bundleEffect(b)
+      }
     }
   }
 
@@ -524,7 +531,8 @@ function buildHiddenItems(theme, shortcuts, bundles, files, allFiles, hiddenMap,
           parentHidden = true
       }
       if (!parentHidden) {
-        addHidden("f", p, p, f.summary || "", f.status, "File", f.status === "both", 0, f.removal)
+        var fileRow = addHidden("f", p, p, f.summary || "", f.status, "File", f.status === "both", 0, f.removal)
+        if (fileRow) withDiff(fileRow, f)
       }
     }
   }

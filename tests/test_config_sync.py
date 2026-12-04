@@ -4075,6 +4075,35 @@ class ReviewRowDiffTests(unittest.TestCase):
             self.assertEqual(row["effect"], effect)
             self.assertEqual(row["preview"], shell["preview"])
 
+    def test_hidden_file_and_folder_rows_keep_their_diffs(self) -> None:
+        choices = {"repo": {"label": "Take repo", "here": "-a\n+b", "repo": ""}}
+        files = [
+            {"path": "hypr/looknfeel.lua", "status": "local", "hidden": True, "summary": "rounding",
+             "effect": "Publish: the repo gets rounding 8 → 4", "preview": "--- repo\n+++ this machine\n-8\n+4"},
+            {"path": "hypr/input.lua", "status": "both", "hidden": True, "effect": "Both changed",
+             "preview": "", "choices": choices, "diff_deferred": True},
+        ]
+        bundles = [{"id": "agents", "kind": "agents", "name": "Agent helpers", "status": "local",
+                    "hidden": True, "changed_count": 2, "files": ["omarchy/agents/a.md", "omarchy/agents/b.md"]}]
+        out = run_model(
+            f"const rows = ctx.buildHiddenItems([], [], {json.dumps(bundles)}, {json.dumps(files)}, [], {{}}, []);"
+            "console.log(JSON.stringify(rows.map(r => Object.assign({}, r, {key: ctx.lazyDiffKey(r)}))));"
+        )
+        rows = {r["itemId"]: r for r in out}
+        file_row = rows["hypr/looknfeel.lua"]
+        self.assertTrue(file_row["hidden"])
+        self.assertEqual(file_row["effect"], files[0]["effect"])
+        self.assertEqual(file_row["preview"], files[0]["preview"])
+        deferred = rows["hypr/input.lua"]
+        self.assertEqual(deferred["choices"], choices)
+        self.assertTrue(deferred["diffDeferred"])
+        self.assertEqual(deferred["key"], "f:hypr/input.lua")
+        folder = rows["agents"]
+        self.assertTrue(folder["lazyDiff"])
+        self.assertEqual(folder["key"], "agents")
+        self.assertEqual(folder["effect"], run_model(
+            f"console.log(JSON.stringify(ctx.bundleEffect({json.dumps(bundles[0])})));"))
+
     def test_a_second_diff_request_waits_for_the_first_instead_of_being_dropped(self) -> None:
         out = run_model(
             "let q = [];"
