@@ -4601,8 +4601,8 @@ class DivergedPluginTests(unittest.TestCase):
             listed = lambda: json.loads((env.home / "cfg" / cs.PLUGIN_LIST_REL).read_text(encoding="utf-8"))["plugins"][0]
 
             seen: list = []
-            real_publish = cs.cmd_publish
-            with patch.object(cs, "cmd_publish", side_effect=lambda ctx, a: (seen.append(list(a.list_plugin)), real_publish(ctx, a))[1]):
+            real_publish = cs.publish_changes
+            with patch.object(cs, "publish_changes", side_effect=lambda ctx, a, *rest: (seen.append(list(a.list_plugin)), real_publish(ctx, a, *rest))[1]):
                 cs.cmd_resync(env.ctx, argparse_ns(side="local", dry_run=True))
                 self.assertEqual(seen, [])  # nothing else to publish, so no publish at all
                 cs.cmd_resync(env.ctx, argparse_ns(side="local"))
