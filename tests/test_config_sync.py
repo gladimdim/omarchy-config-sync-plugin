@@ -4075,6 +4075,88 @@ class ReviewRowDiffTests(unittest.TestCase):
             self.assertEqual(row["effect"], effect)
             self.assertEqual(row["preview"], shell["preview"])
 
+    def _cli(self, env: TempHome, *argv: str) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with patch.dict(os.environ, {"HOME": str(env.home), "XDG_DATA_HOME": str(env.data)}), patch("sys.stdout", buf):
+            code = cs.main(list(argv))
+        out = buf.getvalue()
+        self.assertLess(len(out.encode("utf-8")), cs.MAX_RESPONSE_BYTES)
+        return code, json.loads(out)
+
+    def _many_large_conflicts(self, env: TempHome, count: int = 48) -> Path:
+        repo = make_config_repo(env.home / "cfg")
+        for i in range(count):
+            write(repo / "hypr" / f"extra{i:02d}.lua", f"-- extra {i}\n")
+        commit_all(repo, "baseline")
+        connect_and_apply(env, repo)
+        line = "-- " + "x" * 175
+        for i in range(count):
+            write(env.ctx.config_hypr / f"extra{i:02d}.lua", "\n".join(f"{line} local {n}" for n in range(220)) + "\n")
+            write(repo / "hypr" / f"extra{i:02d}.lua", "\n".join(f"{line} repo {n}" for n in range(220)) + "\n")
+        commit_all(repo, "other machine rewrites them")
+        return repo
+
+    def test_many_large_conflicts_keep_the_snapshot_under_the_response_limit(self) -> None:
+        with TempHome() as env:
+            self._many_large_conflicts(env)
+            full = cs.cmd_snapshot(env.ctx, argparse_ns())
+            self.assertGreater(len(json.dumps(full, ensure_ascii=False).encode("utf-8")), cs.MAX_RESPONSE_BYTES)
+
+            code, snap = self._cli(env, "snapshot")
+            self.assertEqual(code, 0, snap.get("error"))
+            rows = [f for f in snap["diff"]["files"] if f["path"].startswith("hypr/extra")]
+            self.assertEqual(len(rows), 48)
+            self.assertTrue(all(r["status"] == "both" for r in rows))
+            shown = [r for r in rows if not r.get("diff_deferred")]
+            deferred = [r for r in rows if r.get("diff_deferred")]
+            self.assertTrue(shown and deferred)
+            self.assertTrue(all(r["preview"] and r["choices"]["repo"]["here"] for r in shown))
+            for r in deferred:
+                self.assertEqual(r["preview"], "")
+                self.assertEqual(r["choices"]["repo"]["label"], "Take repo")
+                self.assertEqual(r["choices"]["repo"]["here"], "")
+                self.assertTrue(r["effect"])
+
+            # The panel row knows to ask for it, and with which command.
+            rel = deferred[-1]["path"]
+            model = run_model(
+                f"const rows = ctx.buildBothItems([], [], [], {json.dumps([deferred[-1], shown[0]])}, [], {{}}, []);"
+                "console.log(JSON.stringify({rows: rows, keys: rows.map(ctx.lazyDiffKey),"
+                " args: rows.map(r => ctx.lazyDiffArgs(ctx.lazyDiffKey(r))), bundle: ctx.lazyDiffArgs('plugin:x')}));"
+            )
+            self.assertEqual([r["diffDeferred"] for r in model["rows"]], [True, False])
+            self.assertEqual(model["keys"], ["f:" + rel, ""])
+            self.assertEqual(model["args"][0], ["row-diff", "f", rel])
+            self.assertEqual(model["bundle"], ["bundle-diff", "plugin:x"])
+
+            # The deferred row's diff loads on demand.
+            code, one = self._cli(env, "row-diff", "f", rel)
+            self.assertEqual(code, 0, one.get("error"))
+            self.assertEqual(one["row_diff"]["id"], rel)
+            self.assertTrue(one["row_diff"]["preview"].startswith("--- this machine\n+++ repo\n"))
+            self.assertIn("this machine after Apply", one["row_diff"]["choices"]["repo"]["here"])
+            code, missing = self._cli(env, "row-diff", "f", "hypr/nope.lua")
+            self.assertEqual(code, 1)
+            self.assertFalse(missing["ok"])
+
+    def test_apply_reports_its_result_when_the_refreshed_snapshot_is_too_large(self) -> None:
+        with TempHome() as env:
+            repo = self._many_large_conflicts(env, count=4)
+            write(repo / "hypr" / "lighting.lua", "-- incoming\n")
+            commit_all(repo, "add lighting")
+            with patch.object(cs, "MAX_RESPONSE_BYTES", 20_000):
+                code, out = self._cli(env, "apply", "--explicit", "--files", "hypr/lighting.lua")
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out["ok"])
+                self.assertIn("could not refresh", out["message"])
+                self.assertTrue(out["snapshot_error"])
+                self.assertNotIn("diff", out)
+                self.assertEqual((env.ctx.config_hypr / "lighting.lua").read_text(encoding="utf-8"), "-- incoming\n")
+                # A plain refresh that does not fit is still an error.
+                code, snap = self._cli(env, "snapshot")
+                self.assertEqual(code, 1)
+                self.assertIn("exceeded", snap["error"])
+
     def test_bindings_file_keeps_its_diff_as_a_view_only_row(self) -> None:
         with TempHome() as env:
             repo = make_config_repo(env.home / "cfg")

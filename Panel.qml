@@ -54,7 +54,8 @@ Panel {
   property var bundleDiffs: []
   property var pluginListDiffs: []
   property var themeDiff: null
-  // Per-file diffs for bundle rows, fetched one bundle at a time on demand.
+  // Diffs fetched on demand, keyed by Model.lazyDiffKey: per-file diffs for
+  // bundle rows, and the diffs of rows past the snapshot's diff budget.
   property var bundleDiffCache: ({})
   property string bundleDiffLoading: ""
   property bool openOnChanges: false
@@ -589,19 +590,22 @@ Panel {
   function loadBundleDiff(id) {
     if (!id || bundleDiffCache[id] || diffProc.running) return
     bundleDiffLoading = id
-    diffProc.command = ["python3", "-u", root.scriptPath, "bundle-diff", id]
+    diffProc.command = ["python3", "-u", root.scriptPath].concat(Model.lazyDiffArgs(id))
     diffProc.running = true
   }
 
   function storeBundleDiff(text) {
     var id = bundleDiffLoading
     bundleDiffLoading = ""
-    var entry = { files: [], more: 0, error: "" }
+    var entry = { files: [], more: 0, preview: "", choices: null, error: "" }
     try {
       var data = JSON.parse(String(text || "").trim())
       if (data.ok && data.bundle_diff) {
         entry.files = data.bundle_diff.files || []
         entry.more = Number(data.bundle_diff.more || 0)
+      } else if (data.ok && data.row_diff) {
+        entry.preview = String(data.row_diff.preview || "")
+        entry.choices = data.row_diff.choices || null
       } else {
         entry.error = String(data.error || "Could not load the diff.")
       }
@@ -3466,13 +3470,16 @@ Panel {
     property var item: null
     property bool open: false
     readonly property string effect: item ? String(item.effect || "") : ""
-    readonly property string preview: item ? String(item.preview || "") : ""
     readonly property bool lazy: !!(item && item.lazyDiff)
-    readonly property string bundleId: item ? String(item.itemId || "") : ""
-    readonly property var bundleEntry: lazy ? root.bundleDiffCache[bundleId] : null
-    readonly property bool hasDiff: preview !== "" || lazy
+    // A file or plugin list row past the snapshot's diff budget loads it when opened.
+    readonly property bool deferred: !!(item && item.diffDeferred)
+    readonly property string lazyKey: Model.lazyDiffKey(item)
+    readonly property var lazyEntry: lazyKey ? root.bundleDiffCache[lazyKey] : null
+    readonly property var bundleEntry: lazy ? lazyEntry : null
+    readonly property string preview: deferred ? String((lazyEntry && lazyEntry.preview) || "") : (item ? String(item.preview || "") : "")
+    readonly property bool hasDiff: preview !== "" || lazyKey !== ""
     // On a both-sides row, the picked choice's result replaces the plain diff.
-    readonly property var choices: item ? item.choices : null
+    readonly property var choices: (deferred && lazyEntry && lazyEntry.choices) ? lazyEntry.choices : (item ? item.choices : null)
     readonly property string choiceKey: {
       if (!item) return ""
       var k = String(item.kind || "f") === "f" ? String(item.itemId || "") : (item.kind + ":" + item.itemId)
@@ -3512,12 +3519,14 @@ Panel {
         cursorShape: Qt.PointingHandCursor
         onClicked: {
           diffRoot.open = !diffRoot.open
-          if (diffRoot.open && diffRoot.lazy) root.loadBundleDiff(diffRoot.bundleId)
+          if (diffRoot.open && diffRoot.lazyKey) root.loadBundleDiff(diffRoot.lazyKey)
         }
       }
     }
 
     readonly property string diffBody: {
+      if (diffRoot.deferred && !diffRoot.lazyEntry) return "Loading…"
+      if (diffRoot.deferred && diffRoot.lazyEntry.error) return diffRoot.lazyEntry.error
       if (diffRoot.showingChoice) return Model.choiceDiffText(diffRoot.choices, diffRoot.choiceKey)
       if (!diffRoot.lazy) return diffRoot.preview
       var e = diffRoot.bundleEntry

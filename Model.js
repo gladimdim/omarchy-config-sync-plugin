@@ -165,7 +165,26 @@ function withDiff(row, src) {
   row.preview = String((src && src.preview) || "")
   // Both-sides files: what Keep local, Take repo and Merge each change.
   row.choices = (src && src.choices) ? src.choices : null
+  // Past the snapshot's diff budget: the diffs load on demand (row-diff).
+  row.diffDeferred = !!(src && src.diff_deferred)
   return row
+}
+
+// The panel's cache key for a diff loaded on demand, or "" if the row has
+// its diff already. Bundle ids (plugin:x, hooks:x, agents, bin, …) never
+// start with "f:" or "l:", so one cache holds both.
+function lazyDiffKey(item) {
+  if (!item) return ""
+  if (item.lazyDiff) return String(item.itemId || "")
+  if (item.diffDeferred) return String(item.kind || "") + ":" + String(item.itemId || "")
+  return ""
+}
+
+// The helper arguments that load one lazyDiffKey.
+function lazyDiffArgs(key) {
+  var k = String(key || "")
+  if (k.indexOf("f:") === 0 || k.indexOf("l:") === 0) return ["row-diff", k.substring(0, 1), k.substring(2)]
+  return ["bundle-diff", k]
 }
 
 // The diff text for one both-sides choice: this machine, then the repo.

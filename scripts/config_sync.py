@@ -44,6 +44,9 @@ CLONE_TIMEOUT = 600
 FETCH_TIMEOUT = 180
 PUSH_TIMEOUT = 600
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+# All review-row diffs (previews and both-sides choice diffs) in one snapshot.
+# Rows past it are sent without them and load on demand (`row-diff`).
+MAX_SNAPSHOT_PREVIEW_BYTES = 2 * 1024 * 1024
 MAX_SUBPROCESS_BYTES = 2 * 1024 * 1024
 MAX_INVENTORY_FILES = 20_000
 MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
@@ -6565,6 +6568,69 @@ def cmd_bundle_diff(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def cmd_row_diff(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    """The preview and choice diffs of one file or plugin list row.
+
+    A snapshot over MAX_SNAPSHOT_PREVIEW_BYTES leaves them out of some rows
+    (diff_deferred); the panel asks for one row when it is opened.
+    """
+    kind, row_id = (list(args.args or []) + ["", ""])[:2]
+    if kind not in {"f", "l"} or not row_id or len(row_id) > 4096:
+        raise SyncError("Pass the kind (f or l) and id of a review row.")
+    diff = build_snapshot(ctx, fetch=False).get("diff") or {}
+    rows = diff.get("files") if kind == "f" else diff.get("plugin_list")
+    key = "path" if kind == "f" else "id"
+    row = next((r for r in (rows or []) if r.get(key) == row_id), None)
+    if not row:
+        raise SyncError(f"No pending changes in {row_id}.")
+    return ok(
+        {
+            "row_diff": {
+                "kind": kind,
+                "id": row_id,
+                "preview": row.get("preview") or "",
+                "choices": row.get("choices") or None,
+            }
+        }
+    )
+
+
+def defer_row_diffs(result: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
+    """Keep the snapshot's diffs within a total budget.
+
+    Each preview is capped, but a both-sides file also carries a diff per
+    choice, so dozens of large conflicts add up to more than MAX_RESPONSE_BYTES.
+    Rows past the budget keep their summary and effect; their preview and
+    choice diffs are blanked and flagged diff_deferred for `row-diff`.
+    """
+    budget = MAX_SNAPSHOT_PREVIEW_BYTES if budget is None else budget
+    diff = result.get("diff")
+    if not isinstance(diff, dict):
+        return result
+    rows = [r for key in ("files", "plugin_list") for r in (diff.get(key) or []) if isinstance(r, dict)]
+    # Visible rows get the budget first; hidden ones are seen less often.
+    rows.sort(key=lambda r: bool(r.get("hidden")))
+    spent = 0
+    for row in rows:
+        choices = row.get("choices") if isinstance(row.get("choices"), dict) else {}
+        texts = [row.get("preview") or ""] + [
+            c.get(side) or "" for c in choices.values() if isinstance(c, dict) for side in ("here", "repo")
+        ]
+        cost = sum(len(json.dumps(t, ensure_ascii=False)) for t in texts if t)
+        if not cost:
+            continue
+        if spent + cost <= budget:
+            spent += cost
+            continue
+        row["preview"] = ""
+        if choices:
+            row["choices"] = {
+                name: {**c, "here": "", "repo": ""} if isinstance(c, dict) else c for name, c in choices.items()
+            }
+        row["diff_deferred"] = True
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Omarchy config-sync backend")
     parser.add_argument(
@@ -6590,6 +6656,7 @@ def build_parser() -> argparse.ArgumentParser:
             "reinstall-plugin",
             "checkout-plugin",
             "bundle-diff",
+            "row-diff",
         ],
     )
     parser.add_argument("args", nargs="*")
@@ -6651,6 +6718,8 @@ def dispatch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         return cmd_checkout_plugin(ctx, args)
     if command == "bundle-diff":
         return cmd_bundle_diff(ctx, args)
+    if command == "row-diff":
+        return cmd_row_diff(ctx, args)
     raise SyncError(f"Unknown command: {command}")
 
 
@@ -6686,12 +6755,21 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 — CLI must never print a traceback to QML
         result = fail(str(exc) or exc.__class__.__name__)
     if result.get("ok") and isinstance(result.get("diff"), dict):
-        result = compact_snapshot_payload(result)
+        result = defer_row_diffs(compact_snapshot_payload(result))
     payload = json.dumps(result, ensure_ascii=False)
     if len(payload.encode("utf-8")) > MAX_RESPONSE_BYTES:
         # Enforce the bound before writing, not after the panel has buffered it all.
-        result = fail("Sync response exceeded the maximum size (5MB); the repo has too much changed data to display safely.")
-        payload = json.dumps(result, ensure_ascii=False)
+        too_large = "Sync response exceeded the maximum size (5MB); the repo has too much changed data to display safely."
+        snapshot_keys = {"configured", "sync_state", "status", "inspect", "diff", "hidden"}
+        if result.get("ok") and args.command not in {"snapshot", "status", "inspect"}:
+            # The operation already ran: still report it, just without the refreshed lists.
+            result = {k: v for k, v in result.items() if k not in snapshot_keys}
+            result["message"] = f"{result.get('message') or 'Done.'} The panel could not refresh: {too_large}"
+            result["snapshot_error"] = too_large
+            payload = json.dumps(result, ensure_ascii=False)
+        if len(payload.encode("utf-8")) > MAX_RESPONSE_BYTES:
+            result = fail(too_large)
+            payload = json.dumps(result, ensure_ascii=False)
     sys.stdout.write(payload + "\n")
     return 0 if result.get("ok") else 1
 
