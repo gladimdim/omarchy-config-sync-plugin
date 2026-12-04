@@ -6389,7 +6389,8 @@ def plugin_commit_problem(plugin_dir: Path, commit: str, tree: dict[str, str]) -
     if not isinstance(manifest, dict):
         return "its manifest.json is not valid JSON"
     schema = manifest.get("schemaVersion")
-    if type(schema) is not int or schema != 1:
+    # Like jq's type-aware `.schemaVersion == 1`: the number 1 or 1.0, never "1" or true.
+    if isinstance(schema, bool) or not isinstance(schema, (int, float)) or schema != 1:
         return "its manifest.json has an unsupported or missing schemaVersion (expected 1)"
     for key in ("id", "name", "version", "kinds", "entryPoints"):
         if key not in manifest:

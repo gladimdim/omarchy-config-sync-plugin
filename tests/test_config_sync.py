@@ -4516,11 +4516,13 @@ class DivergedPluginTests(unittest.TestCase):
                     cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
                 self._assert_checkout_untouched(plugin, ours)
 
-        with TempHome() as env:
-            plugin, _, theirs = self._diverged_with_target_manifest(env, manifest())
-            out = cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
-            self.assertTrue(out["ok"], out)
-            self.assertEqual(git(plugin, "rev-parse", "HEAD").stdout.strip(), theirs)
+        # jq's `.schemaVersion == 1` accepts the JSON number 1.0 too.
+        for name, change in {"schema 1": manifest(), "schema 1.0": manifest(schemaVersion=1.0)}.items():
+            with self.subTest(name), TempHome() as env:
+                plugin, _, theirs = self._diverged_with_target_manifest(env, change)
+                out = cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
+                self.assertTrue(out["ok"], out)
+                self.assertEqual(git(plugin, "rev-parse", "HEAD").stdout.strip(), theirs)
 
     def test_checkout_rolls_back_when_omarchy_validate_rejects_the_result(self) -> None:
         with TempHome() as env:
