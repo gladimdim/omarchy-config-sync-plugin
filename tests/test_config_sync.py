@@ -3423,7 +3423,8 @@ def make_git_plugin(root: Path, pid: str, version: str, origin: str | None = Non
     init_repo(root)
     write(
         root / "manifest.json",
-        json.dumps({"schemaVersion": 1, "id": pid, "name": pid.title(), "version": version, "kinds": ["bar-widget"]}),
+        json.dumps({"schemaVersion": 1, "id": pid, "name": pid.title(), "version": version, "kinds": ["bar-widget"],
+                    "entryPoints": {"barWidget": "Main.qml"}}),
     )
     write(root / "Main.qml", f"import QtQuick\nItem {{ /* {version} */ }}\n")
     commit_all(root, f"v{version}")
@@ -4290,6 +4291,124 @@ class DivergedPluginTests(unittest.TestCase):
             self.assertEqual(git(plugin, "rev-parse", "HEAD").stdout.strip(), theirs)
             self.assertEqual(git(plugin, "branch", "--show-current").stdout.strip(), f"config-sync/{theirs[:7]}")
             self.assertEqual(git(plugin, "rev-parse", "main").stdout.strip(), ours)
+
+    def _list_and_connect(self, env: TempHome, commit: str) -> None:
+        repo = make_config_repo(env.home / "cfg")
+        write_plugin_list(
+            repo,
+            [{"id": self.PID, "name": "Browser Picker", "version": "0.3.0", "commit": commit, "source": self.SOURCE}],
+        )
+        commit_all(repo, "list browser picker")
+        cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+
+    def _assert_checkout_untouched(self, plugin: Path, ours: str) -> None:
+        self.assertEqual(git(plugin, "rev-parse", "HEAD").stdout.strip(), ours)
+        self.assertEqual(git(plugin, "branch", "--show-current").stdout.strip(), "main")
+        self.assertEqual(git(plugin, "branch", "--list", "config-sync/*").stdout.strip(), "")
+        self.assertEqual(git(plugin, "status", "--porcelain").stdout.strip(), "")
+
+    def test_checkout_refuses_to_overwrite_an_ignored_local_file(self) -> None:
+        with TempHome() as env:
+            plugin, ours, _ = self._diverged_checkout(env)
+            git(plugin, "switch", "-q", "picker-fix")
+            write(plugin / "preferences.json", '{"mode":"repo"}\n')
+            commit_all(plugin, "track preferences")
+            theirs = git(plugin, "rev-parse", "HEAD").stdout.strip()
+            git(plugin, "switch", "-q", "main")
+            write(plugin / ".gitignore", "preferences.json\n")
+            commit_all(plugin, "ignore preferences")
+            ours = git(plugin, "rev-parse", "HEAD").stdout.strip()
+            write(plugin / "preferences.json", '{"mode":"local"}\n')
+            self.assertEqual(git(plugin, "status", "--porcelain").stdout.strip(), "")
+            self._list_and_connect(env, theirs)
+
+            with self.assertRaises(cs.SyncError) as caught:
+                cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
+            self.assertIn("preferences.json", str(caught.exception))
+            self.assertEqual((plugin / "preferences.json").read_text(encoding="utf-8"), '{"mode":"local"}\n')
+            self._assert_checkout_untouched(plugin, ours)
+
+    def test_checkout_refuses_a_file_in_place_of_a_tracked_folder(self) -> None:
+        with TempHome() as env:
+            plugin, ours, _ = self._diverged_checkout(env)
+            git(plugin, "switch", "-q", "picker-fix")
+            write(plugin / "cache" / "state.json", "{}\n")
+            commit_all(plugin, "track cache/state.json")
+            theirs = git(plugin, "rev-parse", "HEAD").stdout.strip()
+            git(plugin, "switch", "-q", "main")
+            write(plugin / ".gitignore", "cache\n")
+            commit_all(plugin, "ignore cache")
+            ours = git(plugin, "rev-parse", "HEAD").stdout.strip()
+            write(plugin / "cache", "local notes\n")
+            self._list_and_connect(env, theirs)
+
+            with self.assertRaises(cs.SyncError):
+                cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
+            self.assertEqual((plugin / "cache").read_text(encoding="utf-8"), "local notes\n")
+            self._assert_checkout_untouched(plugin, ours)
+
+    def _diverged_with_target_manifest(self, env: TempHome, change) -> tuple[Path, str, str]:
+        plugin, ours, _ = self._diverged_checkout(env)
+        git(plugin, "switch", "-q", "picker-fix")
+        change(plugin)
+        commit_all(plugin, "change the manifest")
+        theirs = git(plugin, "rev-parse", "HEAD").stdout.strip()
+        git(plugin, "switch", "-q", "main")
+        self._list_and_connect(env, theirs)
+        return plugin, ours, theirs
+
+    def test_checkout_refuses_a_commit_without_a_manifest(self) -> None:
+        with TempHome() as env:
+            plugin, ours, _ = self._diverged_with_target_manifest(env, lambda p: (p / "manifest.json").unlink())
+            with self.assertRaises(cs.SyncError) as caught:
+                cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
+            self.assertIn("manifest.json", str(caught.exception))
+            self._assert_checkout_untouched(plugin, ours)
+
+    def test_checkout_refuses_a_commit_whose_manifest_omarchy_would_reject(self) -> None:
+        def manifest(**changes):
+            base = {"schemaVersion": 1, "id": self.PID, "name": "Picker", "version": "0.4.0",
+                    "kinds": ["bar-widget"], "entryPoints": {"barWidget": "Main.qml"}}
+            base.update(changes)
+            return lambda p: write(p / "manifest.json", json.dumps({k: v for k, v in base.items() if v is not None}))
+
+        cases = {
+            "not json": lambda p: write(p / "manifest.json", "{not json"),
+            "string schema": manifest(schemaVersion="1"),
+            "bool schema": manifest(schemaVersion=True),
+            "no version": manifest(version=None),
+            "reserved id": manifest(id="omarchy.picker"),
+            "empty kinds": manifest(kinds=[]),
+            "missing entry file": manifest(entryPoints={"barWidget": "Gone.qml"}),
+            "escaping entry": manifest(entryPoints={"barWidget": "../Main.qml"}),
+            "kind without entry": manifest(kinds=["bar-widget", "panel"]),
+            "bad section": manifest(barWidget={"defaultSection": "middle"}),
+            "symlink": lambda p: (manifest()(p), os.symlink("Main.qml", p / "Link.qml")),
+        }
+        for name, change in cases.items():
+            with self.subTest(name), TempHome() as env:
+                plugin, ours, _ = self._diverged_with_target_manifest(env, change)
+                with self.assertRaises(cs.SyncError):
+                    cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
+                self._assert_checkout_untouched(plugin, ours)
+
+        with TempHome() as env:
+            plugin, _, theirs = self._diverged_with_target_manifest(env, manifest())
+            out = cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(git(plugin, "rev-parse", "HEAD").stdout.strip(), theirs)
+
+    def test_checkout_rolls_back_when_omarchy_validate_rejects_the_result(self) -> None:
+        with TempHome() as env:
+            plugin, ours, _ = self._diverged_checkout(env)
+            theirs = git(plugin, "rev-parse", "picker-fix").stdout.strip()
+            self._list_and_connect(env, theirs)
+            rejected = subprocess.CompletedProcess([], 1, "", "omarchy-plugin-validate: nope\n")
+            with patch.object(cs, "run_plugin_validator", return_value=rejected):
+                with self.assertRaises(cs.SyncError) as caught:
+                    cs.cmd_checkout_plugin(env.ctx, argparse_ns(args=[self.PID]))
+            self.assertIn("nope", str(caught.exception))
+            self._assert_checkout_untouched(plugin, ours)
 
     def test_unlisted_checkout_shows_the_diff_against_the_repos_copied_files(self) -> None:
         with TempHome() as env:

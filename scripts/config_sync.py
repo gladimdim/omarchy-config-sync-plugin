@@ -12,6 +12,7 @@ import errno
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -6340,6 +6341,121 @@ def cmd_update_plugin(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     return snap
 
 
+# The checks omarchy-plugin-validate runs before an update is kept: Check out
+# applies them to the target commit's tree before switching to it.
+PLUGIN_KIND_ENTRY_POINTS = {
+    "bar": "bar",
+    "bar-widget": "barWidget",
+    "menu": "menu",
+    "overlay": "overlay",
+    "panel": "panel",
+    "service": "service",
+}
+BAR_WIDGET_SECTIONS = {"left", "centerBegin", "center", "centerEnd", "tray", "right"}
+GIT_FILE_MODES = {"100644", "100755"}
+
+
+def plugin_tree(plugin_dir: Path, rev: str) -> dict[str, str] | None:
+    """Path -> git mode for every file, link and submodule in a commit."""
+    listing = run_git(plugin_dir, [*PLUGIN_GIT_SAFE, "ls-tree", "-r", "-z", "--full-tree", rev], timeout=30)
+    if listing.returncode != 0:
+        return None
+    tree: dict[str, str] = {}
+    for record in (listing.stdout or "").split("\0"):
+        meta, sep, path = record.partition("\t")
+        if sep:
+            tree[path] = meta.split(" ", 1)[0]
+    return tree
+
+
+def plugin_commit_problem(plugin_dir: Path, commit: str, tree: dict[str, str]) -> str | None:
+    """Why `omarchy plugin validate` would reject the plugin at commit, or None."""
+    if tree.get("manifest.json") not in GIT_FILE_MODES:
+        return "it has no manifest.json"
+    shown = run_git(plugin_dir, [*PLUGIN_GIT_SAFE, "show", f"{commit}:manifest.json"], timeout=15)
+    try:
+        manifest = json.loads(shown.stdout or "") if shown.returncode == 0 else None
+    except ValueError:
+        manifest = None
+    if not isinstance(manifest, dict):
+        return "its manifest.json is not valid JSON"
+    schema = manifest.get("schemaVersion")
+    if type(schema) is not int or schema != 1:
+        return "its manifest.json has an unsupported or missing schemaVersion (expected 1)"
+    for key in ("id", "name", "version", "kinds", "entryPoints"):
+        if key not in manifest:
+            return f"its manifest.json is missing '{key}'"
+    pid = manifest["id"]
+    if not valid_plugin_id(pid) or pid.startswith("omarchy."):
+        return f"its manifest.json has an invalid plugin id {str(pid)[:60]!r}"
+    kinds = manifest["kinds"]
+    if not isinstance(kinds, list) or not kinds:
+        return "its manifest 'kinds' is not a non-empty array"
+    entry_points = manifest["entryPoints"]
+    if not isinstance(entry_points, dict):
+        return "its manifest 'entryPoints' is not an object"
+    bar_widget = manifest.get("barWidget")
+    if isinstance(bar_widget, dict) and "defaultSection" in bar_widget:
+        section = bar_widget["defaultSection"]
+        if not isinstance(section, str) or section not in BAR_WIDGET_SECTIONS:
+            return "its manifest 'barWidget.defaultSection' is not a known bar section"
+    for entry in entry_points.values():
+        if not isinstance(entry, str) or not entry or "\n" in entry or entry.startswith("/") or ".." in entry:
+            return f"its manifest has an unsafe entry point {str(entry)[:60]!r}"
+        if tree.get(posixpath.normpath(entry)) not in GIT_FILE_MODES:
+            return f"its entry point {entry[:60]!r} does not exist"
+    for kind, key in PLUGIN_KIND_ENTRY_POINTS.items():
+        if kind in kinds and key not in entry_points:
+            return f"its kind '{kind}' has no 'entryPoints.{key}'"
+    link = next((path for path, mode in tree.items() if mode == "120000"), None)
+    if link:
+        return f"it contains a symlink ({link[:80]}), which Omarchy does not allow in a plugin"
+    return None
+
+
+def checkout_would_overwrite(plugin_dir: Path, head_tree: dict[str, str], target_tree: dict[str, str]) -> list[str]:
+    """Untracked or ignored local paths that switching to target_tree would replace.
+
+    git switch refuses to overwrite an untracked file but silently replaces an
+    ignored one (a plugin's local preferences, say). Anything on disk where the
+    target puts a file it did not track before counts.
+    """
+    hits: set[str] = set()
+    for path in target_tree:
+        if path in head_tree:
+            continue
+        parts = path.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            if prefix in head_tree:
+                continue  # tracked here: git replaces it like any other tracked file
+            local = plugin_dir / prefix
+            if depth < len(parts):
+                if local.is_symlink() or (os.path.lexists(local) and not local.is_dir()):
+                    hits.add(prefix)  # a file where the target needs a folder
+                    break
+                continue
+            if local.is_dir() and not local.is_symlink():
+                # A folder where the target puts a file: only its untracked content is at risk.
+                extra = run_git(plugin_dir, [*PLUGIN_GIT_SAFE, "ls-files", "-z", "--others", "--", prefix], timeout=15)
+                if extra.returncode != 0 or (extra.stdout or "").strip("\0"):
+                    hits.add(prefix)
+            elif os.path.lexists(local):
+                hits.add(prefix)
+    return sorted(hits)
+
+
+def run_plugin_validator(plugin_dir: Path) -> subprocess.CompletedProcess[str] | None:
+    """Omarchy's own validator on the checked-out folder, if it is installed."""
+    validator = shutil.which("omarchy-plugin-validate")
+    if not validator:
+        return None
+    try:
+        return run_bounded([validator, str(plugin_dir)], timeout=60)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([validator], 1, "", "timed out")
+
+
 def cmd_checkout_plugin(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     """Check out the listed commit of a diverged git plugin on a new branch.
 
@@ -6360,11 +6476,36 @@ def cmd_checkout_plugin(ctx: Context, args: argparse.Namespace) -> dict[str, Any
     dirty = run_git(plugin_dir, [*PLUGIN_GIT_SAFE, "status", "--porcelain"], timeout=15)
     if dirty.returncode != 0 or (dirty.stdout or "").strip():
         raise SyncError(f"{pid} has uncommitted changes. Commit or stash them in {plugin_dir} first.")
-    previous = plugin_git_branch(plugin_dir) or plugin_git_commit(plugin_dir)[:7]
+    previous_branch, previous_commit = plugin_git_branch(plugin_dir), plugin_git_commit(plugin_dir)
+    previous = previous_branch or previous_commit[:7]
     branch = f"config-sync/{commit[:7]}"
     if run_git(plugin_dir, ["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], timeout=10).returncode == 0:
         raise SyncError(f"{pid} already has a branch {branch}. Switch to it by hand: git -C {plugin_dir} switch {branch}")
+    head_tree, target_tree = plugin_tree(plugin_dir, "HEAD"), plugin_tree(plugin_dir, commit)
+    if head_tree is None or target_tree is None:
+        raise SyncError(f"Could not read the files of {pid} at {commit[:7]}.")
+    problem = plugin_commit_problem(plugin_dir, commit, target_tree)
+    if problem:
+        raise SyncError(f"Did not check out {pid} at {commit[:7]}: {problem}, so Omarchy would not load it.")
+    overwrites = checkout_would_overwrite(plugin_dir, head_tree, target_tree)
+    if overwrites:
+        raise SyncError(
+            f"Did not check out {pid} at {commit[:7]}: it would overwrite {_name_list(overwrites)}, "
+            f"which git does not track here. Move them out of {plugin_dir} first."
+        )
     run_git(plugin_dir, [*PLUGIN_GIT_SAFE, "switch", "-c", branch, commit], timeout=30, check=True)
+    validated = run_plugin_validator(plugin_dir)
+    if validated is not None and validated.returncode != 0:
+        # Like omarchy-plugin-update: a commit the validator rejects is rolled back.
+        back = ["switch", previous_branch] if previous_branch else ["switch", "--detach", previous_commit]
+        restored = run_git(plugin_dir, [*PLUGIN_GIT_SAFE, *back], timeout=30).returncode == 0
+        if restored:
+            run_git(plugin_dir, ["branch", "-D", branch], timeout=10)
+        reason = ((validated.stderr or validated.stdout or "").strip().splitlines() or ["rejected"])[-1]
+        raise SyncError(
+            f"omarchy plugin validate rejected {pid} at {commit[:7]} ({reason[:200]}). "
+            + (f"It is back on {previous}." if restored else f"Switch back by hand: git -C {plugin_dir} switch {previous}")
+        )
     snap = build_snapshot(ctx, fetch=False)
     snap["message"] = (
         f"{pid} is now on {branch} at {commit[:7]}. Its previous branch {previous} is still there. "
