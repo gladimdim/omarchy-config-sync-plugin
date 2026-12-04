@@ -702,7 +702,11 @@ Panel {
     } else if (kind === "resync-repo") {
       run(["resync", "--side", "repo"])
     } else if (kind === "resync-local") {
-      run(["resync", "--side", "local"])
+      // Diverged and fork-only plugin rows are only published when ticked.
+      var rargs = ["resync", "--side", "local"]
+      var rlist = selectedPublishListPlugins()
+      for (var ri = 0; ri < rlist.length; ri++) rargs.push("--list-plugin", rlist[ri])
+      run(rargs)
     }
   }
 

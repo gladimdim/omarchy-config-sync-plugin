@@ -4462,6 +4462,32 @@ class DivergedPluginTests(unittest.TestCase):
         self.assertFalse(row["commit_not_on_origin"])
         self.assertNotIn("origin branch", row["summary"])
 
+    def test_resync_from_this_machine_leaves_a_diverged_fork_only_commit_unticked(self) -> None:
+        with TempHome() as env:
+            plugin, ours, theirs = self._diverged_checkout(env)
+            git(plugin, "update-ref", "refs/remotes/origin/main", theirs)
+            git(plugin, "update-ref", "refs/remotes/fork/feature", ours)
+            self._list_and_connect(env, theirs)
+            row = self._row(env)
+            self.assertTrue(row["diverged"])
+            self.assertTrue(row["commit_not_on_origin"])
+            self.assertFalse(row["default_publish"])
+            listed = lambda: json.loads((env.home / "cfg" / cs.PLUGIN_LIST_REL).read_text(encoding="utf-8"))["plugins"][0]
+
+            seen: list = []
+            real_publish = cs.cmd_publish
+            with patch.object(cs, "cmd_publish", side_effect=lambda ctx, a: (seen.append(list(a.list_plugin)), real_publish(ctx, a))[1]):
+                cs.cmd_resync(env.ctx, argparse_ns(side="local", dry_run=True))
+                self.assertEqual(seen, [])  # nothing else to publish, so no publish at all
+                cs.cmd_resync(env.ctx, argparse_ns(side="local"))
+                self.assertEqual(seen, [])
+                self.assertEqual(listed()["commit"], theirs)
+
+                out = cs.cmd_resync(env.ctx, argparse_ns(side="local", list_plugin=[self.PID]))
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(seen, [[self.PID]])
+            self.assertEqual(listed()["commit"], ours)
+
     def test_publishing_a_diverged_row_lists_this_machines_commit_and_branch(self) -> None:
         with TempHome() as env:
             repo = make_config_repo(env.home / "cfg")

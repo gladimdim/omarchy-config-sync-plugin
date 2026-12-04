@@ -5875,11 +5875,17 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     ]
     theme = any(item["path"] == THEME_REL and not item.get("hidden") and item.get("status") in wanted_status for item in diff["files"])
     # Listed plugins are installed through Omarchy, never copied, so only the
-    # publishing side has plugin list rows to act on.
+    # publishing side has plugin list rows to act on. A diverged checkout or a
+    # commit only a fork has stays an explicit per-row choice (--list-plugin),
+    # as in the panel, where those rows start unticked.
+    opted_in = {p for p in (getattr(args, "list_plugin", None) or []) if p}
     list_plugins = [
         row["id"]
         for row in (diff.get("plugin_list") or [])
-        if side == "local" and not row.get("hidden") and (row.get("status") in {"local", "added-local"} or row.get("diverged"))
+        if side == "local"
+        and not row.get("hidden")
+        and (row.get("status") in {"local", "added-local"} or row.get("diverged"))
+        and (row["id"] in opted_in or not (row.get("diverged") or row.get("commit_not_on_origin")))
     ]
 
     nested = argparse.Namespace(
