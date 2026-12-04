@@ -187,6 +187,14 @@ function lazyDiffArgs(key) {
   return ["bundle-diff", k]
 }
 
+// Queue a diff request unless it is cached, loading, or already queued.
+// One helper runs at a time; the panel starts the next when it finishes.
+function queueDiff(queue, cache, loading, key) {
+  var q = queue || []
+  if (!key || (cache && cache[key]) || key === loading || q.indexOf(key) >= 0) return q
+  return q.concat([key])
+}
+
 // The diff text for one both-sides choice: this machine, then the repo.
 function choiceDiffText(choices, side) {
   var c = choices && choices[side]

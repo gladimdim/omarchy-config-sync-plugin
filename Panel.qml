@@ -58,6 +58,8 @@ Panel {
   // bundle rows, and the diffs of rows past the snapshot's diff budget.
   property var bundleDiffCache: ({})
   property string bundleDiffLoading: ""
+  // Keys waiting for diffProc, so opening a second row while one loads is not dropped.
+  property var diffQueue: []
   property bool openOnChanges: false
   // 0 normal, 1 half screen, 2 full screen. Cycled by the header button or "f".
   property int sizeMode: 0
@@ -588,7 +590,23 @@ Panel {
   }
 
   function loadBundleDiff(id) {
-    if (!id || bundleDiffCache[id] || diffProc.running) return
+    diffQueue = Model.queueDiff(diffQueue, bundleDiffCache, bundleDiffLoading, id)
+    nextBundleDiff()
+  }
+
+  function diffProcStopped() {
+    if (!diffProc.running && bundleDiffLoading !== "") storeBundleDiff("")
+    nextBundleDiff()
+  }
+
+  function nextBundleDiff() {
+    if (diffProc.running || bundleDiffLoading !== "" || diffQueue.length === 0) return
+    var id = diffQueue[0]
+    diffQueue = diffQueue.slice(1)
+    if (bundleDiffCache[id]) {
+      nextBundleDiff()
+      return
+    }
     bundleDiffLoading = id
     diffProc.command = ["python3", "-u", root.scriptPath].concat(Model.lazyDiffArgs(id))
     diffProc.running = true
@@ -596,6 +614,7 @@ Panel {
 
   function storeBundleDiff(text) {
     var id = bundleDiffLoading
+    if (!id) return
     bundleDiffLoading = ""
     var entry = { files: [], more: 0, preview: "", choices: null, error: "" }
     try {
@@ -617,6 +636,7 @@ Panel {
     for (var i = 0; i < keys.length; i++) next[keys[i]] = bundleDiffCache[keys[i]]
     next[id] = entry
     bundleDiffCache = next
+    Qt.callLater(root.nextBundleDiff)
   }
 
   function selectSide(kind, id, side) {
@@ -929,6 +949,9 @@ Panel {
       onStreamFinished: root.storeBundleDiff(text)
     }
     stderr: StdioCollector { waitForEnd: true }
+    // A helper that exited without output (failed to start, killed) must not
+    // stall the queue: record the failure, then move on to the next diff.
+    onRunningChanged: if (!running) Qt.callLater(root.diffProcStopped)
   }
 
   IpcHandler {

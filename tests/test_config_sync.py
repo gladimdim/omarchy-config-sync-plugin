@@ -4075,6 +4075,19 @@ class ReviewRowDiffTests(unittest.TestCase):
             self.assertEqual(row["effect"], effect)
             self.assertEqual(row["preview"], shell["preview"])
 
+    def test_a_second_diff_request_waits_for_the_first_instead_of_being_dropped(self) -> None:
+        out = run_model(
+            "let q = [];"
+            "q = ctx.queueDiff(q, {}, 'agents', 'agents');"  # already loading
+            "q = ctx.queueDiff(q, {}, 'agents', 'hooks:post-update.d');"
+            "q = ctx.queueDiff(q, {}, 'agents', 'hooks:post-update.d');"  # opened twice
+            "q = ctx.queueDiff(q, {'bin': {files: []}}, 'agents', 'bin');"  # cached
+            "q = ctx.queueDiff(q, {}, 'agents', 'f:hypr/a.lua');"
+            "q = ctx.queueDiff(q, {}, 'agents', '');"
+            "console.log(JSON.stringify(q));"
+        )
+        self.assertEqual(out, ["hooks:post-update.d", "f:hypr/a.lua"])
+
     def _cli(self, env: TempHome, *argv: str) -> tuple[int, dict]:
         buf = io.StringIO()
         with patch.dict(os.environ, {"HOME": str(env.home), "XDG_DATA_HOME": str(env.data)}), patch("sys.stdout", buf):
