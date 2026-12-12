@@ -5675,6 +5675,19 @@ def listed_plugin_arg(args: argparse.Namespace) -> str:
     return pid
 
 
+def _missing_plugin_entry(ctx: Context, listed: dict[str, dict[str, Any]], pid: str) -> dict[str, Any]:
+    if not valid_plugin_id(pid):
+        raise SyncError("Pass the id of a plugin from the repo's plugin list.")
+    entry = listed.get(pid)
+    if not entry:
+        raise SyncError(f"{pid} is not in the repo's plugin list.")
+    if not entry["source"]:
+        raise SyncError(f"The repo's plugin list has no git source for {pid}. Install it by hand.")
+    if os.path.lexists(ctx.config_plugins / pid):
+        raise SyncError(f"{pid} is already installed on this machine.")
+    return entry
+
+
 def cmd_install_plugin(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     """Open Omarchy's own `plugin add` flow for a plugin listed in plugins.json.
 
@@ -5684,17 +5697,80 @@ def cmd_install_plugin(ctx: Context, args: argparse.Namespace) -> dict[str, Any]
     """
     pid = listed_plugin_arg(args)
     repo = configured_repo(ctx)
-    entry = repo_plugin_list(repo).get(pid)
-    if not entry:
-        raise SyncError(f"{pid} is not in the repo's plugin list.")
-    if not entry["source"]:
-        raise SyncError(f"The repo's plugin list has no git source for {pid}. Install it by hand.")
-    if os.path.lexists(ctx.config_plugins / pid):
-        raise SyncError(f"{pid} is already installed on this machine.")
+    entry = _missing_plugin_entry(ctx, repo_plugin_list(repo), pid)
     if not launch_omarchy_terminal("omarchy-plugin-add " + shlex.quote(entry["source"])):
         raise SyncError(f"Could not open Omarchy's plugin installer. Run: omarchy plugin add {entry['source']}")
     snap = build_snapshot(ctx, fetch=False)
     snap["message"] = f"Opened Omarchy's installer for {entry['name']}. Refresh this panel when it finishes."
+    return snap
+
+
+def install_plugins_command(entries: list[dict[str, Any]]) -> str:
+    """Shell for Omarchy's terminal: confirm once, then add each missing plugin."""
+    if len(entries) == 1:
+        return "omarchy-plugin-add " + shlex.quote(entries[0]["source"])
+    total = len(entries)
+    lines = [
+        "printf '\\n⚠️  Plugins run as arbitrary, unsandboxed code inside your long-lived\\n  omarchy-shell process. Only add repos you trust, and review the code\\n  before you enable them.\\n\\n'",
+        f"printf 'Plugins to install (%d):\\n' {total}",
+    ]
+    for entry in entries:
+        label = entry["id"] if entry["name"] == entry["id"] else f"{entry['name']} ({entry['id']})"
+        lines.append(
+            f"printf '  • %s — %s\\n' {shlex.quote(label)} {shlex.quote(entry['source'])}"
+        )
+    lines.extend([
+        "printf '\\n'",
+        "if command -v gum >/dev/null 2>&1; then gum confirm "
+        + shlex.quote(f"Install all {total} plugins?")
+        + " || exit 130; "
+        "else printf "
+        + shlex.quote(f"Install all {total} plugins? [y/N] ")
+        + "; read -r reply || exit 130; "
+        'case "$reply" in [yY]|[yY][eE][sS]) ;; *) exit 130 ;; esac; fi',
+        "failed=0",
+    ])
+    for idx, entry in enumerate(entries, start=1):
+        lines.append(
+            f"printf '\\n[%d/%d] Installing %s...\\n' {idx} {total} {shlex.quote(entry['id'])}; "
+            f"omarchy-plugin-add --yes {shlex.quote(entry['source'])} || failed=$((failed + 1))"
+        )
+    lines.append(
+        'if [ "$failed" -gt 0 ]; then '
+        'printf \'\\n%d plugin(s) failed to install.\\n\' "$failed" >&2; exit 1; fi'
+    )
+    return "( " + "; ".join(lines) + " )"
+
+
+def cmd_install_plugins(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    """Open Omarchy's `plugin add` flow for missing plugins listed in plugins.json."""
+    repo = configured_repo(ctx)
+    listed = repo_plugin_list(repo)
+    if args.args:
+        seen: set[str] = set()
+        entries = []
+        for pid in args.args:
+            entry = _missing_plugin_entry(ctx, listed, pid)
+            if pid not in seen:
+                seen.add(pid)
+                entries.append(entry)
+    else:
+        entries = [
+            listed[pid]
+            for pid in sorted(listed)
+            if listed[pid]["source"] and not os.path.lexists(ctx.config_plugins / pid)
+        ]
+        if not entries:
+            raise SyncError("No missing plugins from the repo's plugin list to install.")
+    command = install_plugins_command(entries)
+    if not launch_omarchy_terminal(command):
+        cmds = "; ".join(f"omarchy plugin add {entry['source']}" for entry in entries)
+        raise SyncError(f"Could not open Omarchy's plugin installer. Run: {cmds}")
+    snap = build_snapshot(ctx, fetch=False)
+    if len(entries) == 1:
+        snap["message"] = f"Opened Omarchy's installer for {entries[0]['name']}. Refresh this panel when it finishes."
+    else:
+        snap["message"] = f"Opened Omarchy's installer for {len(entries)} plugins. Refresh this panel when it finishes."
     return snap
 
 
@@ -5773,6 +5849,7 @@ def build_parser() -> argparse.ArgumentParser:
             "open",
             "terminal",
             "install-plugin",
+            "install-plugins",
             "update-plugin",
             "reinstall-plugin",
         ],
@@ -5828,6 +5905,8 @@ def dispatch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         return cmd_terminal(ctx, args)
     if command == "install-plugin":
         return cmd_install_plugin(ctx, args)
+    if command == "install-plugins":
+        return cmd_install_plugins(ctx, args)
     if command == "update-plugin":
         return cmd_update_plugin(ctx, args)
     if command == "reinstall-plugin":

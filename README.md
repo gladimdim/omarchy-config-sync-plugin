@@ -87,7 +87,7 @@ Leftovers from a save, a copy, or an editor — `*.bak`, `*.bak.1`, `*.bak-old`,
 
 A plugin folder with a `.git` checkout is never copied in either direction, so Apply cannot downgrade it or leave `omarchy plugin update` refusing to fast-forward. Instead, Publish records it in `plugins.json` (credentials are stripped from the source URL), and on the other machine the Changes tab shows:
 
-- **Install** when a listed plugin is missing. It opens Omarchy's own plugin installer (`omarchy plugin add <source>`) in a floating terminal, so you see Omarchy's warning and confirm there.
+- **Install** when a listed plugin is missing. It opens Omarchy's own plugin installer (`omarchy plugin add <source>`) in a floating terminal, so you see Omarchy's warning and confirm there. When multiple listed plugins are missing, **Install all plugins** opens a single floating terminal to confirm once and install them sequentially.
 - **Update** when the repo lists a newer version or a commit this checkout has not seen. It opens `omarchy plugin update <id>`, which pulls the plugin's upstream, not the repo.
 - An outgoing row when this machine is ahead, or when you uninstalled a listed plugin (unticked by default).
 

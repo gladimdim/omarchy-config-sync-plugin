@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3769,6 +3770,145 @@ console.log(JSON.stringify({{
         # Install rows are buttons, never Apply picks.
         self.assertEqual(out["picked"], 1)
         self.assertEqual(out["category"], "plugins")
+
+    def test_install_all_plugins_launches_single_terminal_for_missing_plugins(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            src_a = "https://github.com/acme/alpha.git"
+            src_b = "https://github.com/acme/beta.git"
+            src_c = "https://github.com/acme/gamma.git"
+            write_plugin_list(
+                repo,
+                [
+                    {"id": "acme.alpha", "name": "Alpha", "source": src_a},
+                    {"id": "acme.beta", "name": "Beta", "source": src_b},
+                    {"id": "acme.gamma", "name": "Gamma", "source": src_c},
+                    {"id": "no.source", "source": "ext::sh -c id"},
+                ],
+            )
+            commit_all(repo, "list")
+            make_git_plugin(env.ctx.config_plugins / "acme.gamma", "acme.gamma", "1.0.0", src_c)
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+
+            launched: list[str] = []
+            with patch.object(cs, "launch_omarchy_terminal", side_effect=lambda cmd: launched.append(cmd) or True):
+                result = cs.cmd_install_plugins(env.ctx, argparse_ns(args=[]))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(launched), 1)
+            self.assertIn(f"omarchy-plugin-add --yes {src_a}", launched[0])
+            self.assertIn(f"omarchy-plugin-add --yes {src_b}", launched[0])
+            self.assertNotIn(src_c, launched[0])
+            self.assertIn("2 plugins", result["message"])
+
+            # Explicit IDs preserve order, deduplicate, and single ID uses single installer command.
+            launched.clear()
+            with patch.object(cs, "launch_omarchy_terminal", side_effect=lambda cmd: launched.append(cmd) or True):
+                single = cs.cmd_install_plugins(env.ctx, argparse_ns(args=["acme.beta", "acme.beta"]))
+            self.assertTrue(single["ok"], single)
+            self.assertEqual(launched, [f"omarchy-plugin-add {src_b}"])
+
+    def test_install_all_plugins_refuses_invalid_or_empty(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            write_plugin_list(repo, [{"id": self.PID, "source": self.SOURCE}])
+            commit_all(repo, "list")
+            make_git_plugin(env.ctx.config_plugins / self.PID, self.PID, "1.0.0", self.SOURCE)
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            with patch.object(cs, "launch_omarchy_terminal") as launch:
+                with self.assertRaises(cs.SyncError):
+                    cs.cmd_install_plugins(env.ctx, argparse_ns(args=[]))
+                for bad in ("missing.plugin", self.PID, "../escape"):
+                    with self.assertRaises(cs.SyncError, msg=bad):
+                        cs.cmd_install_plugins(env.ctx, argparse_ns(args=[bad]))
+                launch.assert_not_called()
+
+    def test_install_plugins_command_confirms_once_and_continues_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log_file = root / "calls.log"
+            fake_add = bin_dir / "omarchy-plugin-add"
+            fake_add.write_text(
+                f"#!/bin/sh\necho \"$*\" >> {shlex.quote(str(log_file))}\n"
+                'case "$*" in *fail.git*) exit 1;; esac\n',
+                encoding="utf-8",
+            )
+            fake_add.chmod(0o755)
+            # Ensure deterministic stdin confirmation without invoking an external gum binary.
+            empty_gum = bin_dir / "gum"
+            empty_gum.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            empty_gum.chmod(0o755)
+            entries = [
+                {"id": "acme.one", "name": "One", "source": "https://github.com/acme/one.git"},
+                {"id": "acme.fail", "name": "Fail", "source": "https://github.com/acme/fail.git"},
+                {"id": "acme.two", "name": "Two", "source": "https://github.com/acme/two.git"},
+            ]
+            cmd = cs.install_plugins_command(entries)
+
+            # Declining gum confirm exits 130 and skips all installs.
+            env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+            declined = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(declined.returncode, 130)
+            self.assertFalse(log_file.exists())
+
+            # Confirming with gum runs every plugin and exits non-zero when any fails.
+            empty_gum.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            ran = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran.returncode, 1)
+            self.assertEqual(
+                log_file.read_text(encoding="utf-8").splitlines(),
+                [
+                    "--yes https://github.com/acme/one.git",
+                    "--yes https://github.com/acme/fail.git",
+                    "--yes https://github.com/acme/two.git",
+                ],
+            )
+
+            # Removing the failing entry succeeds with exit code 0.
+            log_file.unlink()
+            cmd_ok = cs.install_plugins_command([entries[0], entries[2]])
+            ok = subprocess.run(["bash", "-c", cmd_ok], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ok.returncode, 0)
+            self.assertEqual(
+                log_file.read_text(encoding="utf-8").splitlines(),
+                [
+                    "--yes https://github.com/acme/one.git",
+                    "--yes https://github.com/acme/two.git",
+                ],
+            )
+
+    def test_model_installable_plugin_ids(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync({json.dumps(str(ROOT / "Model.js"))}, 'utf8').replace(/^\\.pragma\\s+library\\s*/m, '');
+const ctx = {{}};
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+const review = ctx.buildIncomingItems([], [], [], [], [], [], {{}}, [
+  {{ id: 'acme.one', name: 'One', status: 'added-repo', action: 'install' }},
+  {{ id: 'acme.upd', name: 'Upd', status: 'repo', action: 'update' }},
+  {{ id: 'acme.two', name: 'Two', status: 'added-repo', action: 'install' }},
+  {{ id: 'acme.one', name: 'One', status: 'added-repo', action: 'install' }},
+]);
+const inspected = [
+  {{ id: 'acme.one', git: true, installed: false, source: 'https://github.com/acme/one.git' }},
+  {{ id: 'acme.done', git: true, installed: true, source: 'https://github.com/acme/done.git' }},
+  {{ id: 'acme.local', git: false, installed: true, source: '' }},
+  {{ id: 'acme.two', git: true, installed: false, source: 'https://github.com/acme/two.git' }},
+];
+console.log(JSON.stringify({{
+  fromReview: ctx.installablePluginIds(review),
+  fromInspect: ctx.installablePluginIds(inspected),
+}}));
+"""
+        out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out["fromReview"], ["acme.one", "acme.two"])
+        self.assertEqual(out["fromInspect"], ["acme.one", "acme.two"])
 
 
 class PublishStagingTests(unittest.TestCase):

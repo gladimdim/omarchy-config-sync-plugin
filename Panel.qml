@@ -148,6 +148,7 @@ Panel {
     return []
   }
   readonly property var incomingItems: Model.buildIncomingItems(incomingTheme, incomingAddedShortcuts, incomingChangedShortcuts, incomingBundles, incomingFiles.concat(differsFiles), diffFiles, hiddenMap, incomingPluginList)
+  readonly property var installablePluginIds: Model.installablePluginIds(incomingItems)
   readonly property var outgoingItems: Model.buildOutgoingItems(outgoingTheme, localAddedShortcuts, localChangedShortcuts, localBundles, localFiles, diffFiles, hiddenMap, outgoingPluginList)
   readonly property var bothItems: Model.buildBothItems(bothTheme, bothShortcuts, bothBundles, bothFiles, diffFiles, hiddenMap)
   readonly property var hiddenItems: Model.buildHiddenItems((themeDiff ? [themeDiff] : []), shortcutDiffs, bundleDiffs, diffFiles, diffFiles, hiddenMap, pluginListDiffs)
@@ -564,6 +565,12 @@ Panel {
     if (action === "install") run(["install-plugin", id])
     else if (action === "update") run(["update-plugin", id])
     else if (action === "reinstall") run(["reinstall-plugin", id])
+  }
+
+  function runInstallAllPlugins(ids) {
+    var list = ids || installablePluginIds
+    if (!list || list.length === 0) return
+    run(["install-plugins"].concat(list))
   }
 
   function selectSide(kind, id, side) {
@@ -1757,6 +1764,10 @@ Panel {
           enabled: !root.busy
           onClicked: root.requestPublish()
         }
+        InstallAllPluginsButton {
+          pluginIds: root.installablePluginIds
+          fontSize: Style.font.body
+        }
       }
 
       Toggle {
@@ -2103,9 +2114,14 @@ Panel {
   Component {
     id: pluginsExtraComp
     Column {
+      id: pluginsExtraCol
+      readonly property var installableIds: Model.installablePluginIds(root.inspect && root.inspect.plugins ? root.inspect.plugins : [])
       width: parent.width
       spacing: Style.space(6)
       PanelSectionHeader { text: "INSTALLED PLUGINS (" + (root.inspect && root.inspect.plugins ? root.inspect.plugins.length : 0) + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
+      InstallAllPluginsButton {
+        pluginIds: pluginsExtraCol.installableIds
+      }
       Text {
         textFormat: Text.PlainText
         visible: !root.inspect || !root.inspect.plugins || root.inspect.plugins.length === 0
@@ -2565,6 +2581,20 @@ Panel {
     }
   }
 
+  component InstallAllPluginsButton: Button {
+    property var pluginIds: []
+    visible: pluginIds && pluginIds.length > 1
+    text: "Install all plugins (" + (pluginIds ? pluginIds.length : 0) + ")"
+    iconText: "󰏗"
+    tooltipText: "Open Omarchy's plugin installer for all missing plugins in one terminal"
+    fontSize: Style.font.caption
+    foreground: root.foreground
+    fontFamily: root.fontFamily
+    bordered: true
+    enabled: !root.busy
+    onClicked: root.runInstallAllPlugins(pluginIds)
+  }
+
   component CategorySection: Column {
     id: catRoot
     property string categoryId: ""
@@ -2577,6 +2607,7 @@ Panel {
     property bool expanded: false
     property Component extraContent: null
 
+    readonly property var installableIds: Model.installablePluginIds(changeItems)
     readonly property int totalCount: changeItems.length + files.length + (inspectItems ? inspectItems.length : 0)
     width: parent ? parent.width : 100
     spacing: Style.space(8)
@@ -2701,6 +2732,9 @@ Panel {
         width: parent.width
         spacing: Style.space(6)
         PanelSectionHeader { text: "PENDING CHANGES (" + catRoot.changeItems.length + ")"; foreground: root.foreground; fontFamily: root.fontFamily }
+        InstallAllPluginsButton {
+          pluginIds: catRoot.categoryId === "plugins" ? catRoot.installableIds : []
+        }
         Repeater {
           model: catRoot.changeItems
           Rectangle {
@@ -2952,6 +2986,7 @@ Panel {
     property string summaryField: "summary"
     property bool expanded: false
     property bool bulkPickable: true
+    readonly property var installableIds: sectionRoot.mixed ? Model.installablePluginIds(files) : []
     readonly property int includedCount: {
       var _ = root.picks
       return Model.pickedInItems(sectionRoot.mixed ? files : [], root.picks)
@@ -3058,9 +3093,10 @@ Panel {
     }
 
     Row {
-      visible: sectionRoot.expanded && sectionRoot.mixed && sectionRoot.bulkPickable
+      visible: sectionRoot.expanded && sectionRoot.mixed && (sectionRoot.bulkPickable || sectionRoot.installableIds.length > 1)
       spacing: Style.space(6)
       Button {
+        visible: sectionRoot.bulkPickable
         text: "Select all"
         iconText: "󰒆"
         tooltipText: "Tick every item in " + sectionRoot.title
@@ -3072,6 +3108,7 @@ Panel {
         onClicked: root.pickItems(sectionRoot.files, true)
       }
       Button {
+        visible: sectionRoot.bulkPickable
         text: "Select none"
         iconText: "󰒇"
         tooltipText: "Untick every item in " + sectionRoot.title
@@ -3081,6 +3118,9 @@ Panel {
         bordered: true
         enabled: sectionRoot.includedCount > 0
         onClicked: root.pickItems(sectionRoot.files, false)
+      }
+      InstallAllPluginsButton {
+        pluginIds: sectionRoot.installableIds
       }
     }
 
