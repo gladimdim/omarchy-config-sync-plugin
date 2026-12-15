@@ -28,7 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 PLUGIN_ID = "gladimdim.config-sync"
 STATE_VERSION = 1
@@ -623,6 +623,119 @@ def machine_local_paths(repo: Path | None = None) -> set[str]:
         if isinstance(item, str) and validate_safe_rel_path(item):
             paths.add(item)
     return paths
+
+
+EXTRA_FILES_KEY = "extra_files"
+EXTRA_FILES_ROOT = "files"
+MAX_EXTRA_FILES = 64
+# Git attribute line that makes a merge of the clone stop on a conflict for
+# extra files instead of combining their lines (see ensure_extra_files_no_merge).
+EXTRA_FILES_MERGE_ATTR = f"/{EXTRA_FILES_ROOT}/** merge=binary"
+
+
+def _plain_rel_path(raw: Any) -> str | None:
+    """raw when it is already a clean relative POSIX path, else None.
+
+    Path() quietly drops `./` and doubled slashes, so validate_safe_rel_path
+    alone would accept `.config/./x`; requiring the canonical spelling keeps
+    one declaration to one path.
+    """
+    if not isinstance(raw, str) or raw != raw.strip() or not validate_safe_rel_path(raw):
+        return None
+    if "\\" in raw or raw.endswith("/") or Path(raw).as_posix() != raw:
+        return None
+    return raw
+
+
+def _rel_overlaps(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _path_overlaps(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def declared_extra_files(repo: Path) -> list[Any]:
+    """The raw `extra_files` list from the repo marker ([] when absent or not a list)."""
+    marker = load_json(repo / MARKER_NAME, default={}, within=repo)
+    raw = marker.get(EXTRA_FILES_KEY) if isinstance(marker, dict) else None
+    return raw if isinstance(raw, list) else []
+
+
+def extra_file_entries(ctx: Context, repo: Path) -> tuple[dict[str, str], list[str]]:
+    """Validated `extra_files` from `.omarchy-config.json`, plus warnings.
+
+    Returns ({repo rel under files/: local rel under ~/.config/}, warnings).
+    The marker lives in the shared repo, so every entry is checked before it
+    can name a file on this machine: a clean `files/...` repo path, a local
+    path that stays under ~/.config after resolving symlinked parents, no
+    clash with another entry or with a path Config Sync already manages, and
+    a local that is a regular file (or missing), never a symlink or folder.
+    Entries that fail are dropped and reported, the rest still sync.
+    """
+    marker = load_json(repo / MARKER_NAME, default={}, within=repo)
+    raw = marker.get(EXTRA_FILES_KEY) if isinstance(marker, dict) else None
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, list):
+        return {}, [f"{EXTRA_FILES_KEY} in {MARKER_NAME} must be a list; ignoring it."]
+    entries: dict[str, str] = {}
+    warnings: list[str] = []
+    config_root = ctx.home / ".config"
+    try:
+        config_resolved = config_root.resolve()
+        managed = [(p, p.resolve()) for p in (ctx.config_hypr, ctx.config_omarchy, *terminal_map(ctx).values())]
+    except (OSError, RuntimeError):
+        return {}, [f"Cannot resolve ~/.config; ignoring {EXTRA_FILES_KEY}."]
+    for index, entry in enumerate(raw):
+        where = f"{EXTRA_FILES_KEY}[{index}]"
+        if len(entries) >= MAX_EXTRA_FILES:
+            warnings.append(f"{EXTRA_FILES_KEY}: more than {MAX_EXTRA_FILES} entries; ignoring the rest.")
+            break
+        if not isinstance(entry, dict):
+            warnings.append(f"{where}: expected {{\"repo\": ..., \"local\": ...}}; ignored.")
+            continue
+        repo_rel = _plain_rel_path(entry.get("repo"))
+        local_rel = _plain_rel_path(entry.get("local"))
+        if repo_rel is None or not repo_rel.startswith(EXTRA_FILES_ROOT + "/"):
+            warnings.append(f"{where}: \"repo\" must be a relative path under {EXTRA_FILES_ROOT}/; ignored.")
+            continue
+        if local_rel is None or not local_rel.startswith(".config/"):
+            warnings.append(
+                f"{where}: \"local\" must be a relative path under .config/ in your home folder; ignored."
+            )
+            continue
+        shown = f"~/{local_rel}"
+        if any(_rel_overlaps(repo_rel, other) for other in entries):
+            warnings.append(f"{shown}: repo path {repo_rel} clashes with another entry; ignored.")
+            continue
+        if any(_rel_overlaps(local_rel, other) for other in entries.values()):
+            warnings.append(f"{shown}: listed more than once; ignored.")
+            continue
+        local = ctx.home / local_rel
+        if os.path.islink(local):
+            warnings.append(f"{shown} is a symlink; only regular files sync. Ignored.")
+            continue
+        try:
+            resolved = local.resolve()
+        except (OSError, RuntimeError):
+            warnings.append(f"{shown} cannot be resolved; ignored.")
+            continue
+        if resolved == config_resolved or not resolved.is_relative_to(config_resolved):
+            warnings.append(f"{shown} resolves outside ~/.config; ignored.")
+            continue
+        if any(_path_overlaps(local, m) or _path_overlaps(resolved, mr) for m, mr in managed):
+            warnings.append(f"{shown} is already synced by Config Sync; ignored.")
+            continue
+        if local.is_dir() or (os.path.lexists(local) and not local.is_file()):
+            warnings.append(f"{shown} is not a regular file; ignored.")
+            continue
+        repo_file = repo / repo_rel
+        if os.path.islink(repo_file) or repo_file.is_dir():
+            warnings.append(f"{shown}: the repo copy {repo_rel} is not a regular file; ignored.")
+            continue
+        entries[repo_rel] = local_rel
+    return entries, warnings
 
 
 def plugin_versions_tracked(repo: Path | None) -> bool:
@@ -1242,7 +1355,10 @@ def write_marker(repo: Path) -> None:
     write_json(marker_path, data, within=repo)
 
 
-def summary_for(rel: str) -> str:
+def summary_for(rel: str, local_rel: str | None = None) -> str:
+    """Readable label for a repo path. Extra files name their local path."""
+    if rel.startswith(EXTRA_FILES_ROOT + "/"):
+        return f"Extra file: ~/{local_rel}" if local_rel else f"Extra file: {rel}"
     if rel in FILE_SUMMARIES:
         return FILE_SUMMARIES[rel]
     if rel.startswith("plugins/"):
@@ -1482,6 +1598,13 @@ def helper_scan_paths(ctx: Context, repo: Path) -> list[tuple[Path, Path]]:
             if suffix and suffix not in PLUGIN_HELPER_SCAN_SUFFIXES:
                 continue
             out.append((path, within))
+    # Extra files (both copies) can launch ~/.local/bin helpers too, such as
+    # a terminal multiplexer's command bindings.
+    extras, _ = extra_file_entries(ctx, repo)
+    for repo_rel, local_rel in extras.items():
+        for path, within in ((ctx.home / local_rel, ctx.home), (repo / repo_rel, repo)):
+            if path.is_file() and not path.is_symlink():
+                out.append((path, within))
     return out
 
 
@@ -2032,6 +2155,13 @@ def collect_inventory(
         if local.is_file() or repo_file.is_file():
             add(rel, local, repo_file, "terminal")
 
+    extras, _ = extra_file_entries(ctx, repo)
+    for rel, local_rel in sorted(extras.items()):
+        local = ctx.home / local_rel
+        repo_file = repo / rel
+        if local.is_file() or repo_file.is_file():
+            add(rel, local, repo_file, "extra", {"summary": summary_for(rel, local_rel), "extra_local": f"~/{local_rel}"})
+
     repo_bin = repo / "bin"
     if bin_names is None:
         bin_names = collect_bin_names(ctx, repo)
@@ -2072,16 +2202,18 @@ MANAGED_ROOTS = ("hypr", "omarchy", "terminals", "plugins", "bin")
 MANAGED_FILES = (MARKER_NAME, PLUGIN_LIST_REL)
 
 
-def managed_repo_paths(repo: Path) -> list[str]:
+def managed_repo_paths(repo: Path, extra_paths: Iterable[str] = ()) -> list[str]:
     """The repo paths a Publish may stage.
 
     Staging this list instead of `git add -A` keeps anything else that lives in
     the clone — a tool's cache folder, a scratch note — out of the commit. A
     root stays listed while it exists or while git still tracks something under
     it, so deleting the last file under a root is still staged as a removal.
+    Declared extra files are listed one by one (not all of files/), so other
+    things kept under files/ stay untracked too.
     """
     paths = []
-    for rel in (*MANAGED_ROOTS, *MANAGED_FILES):
+    for rel in (*MANAGED_ROOTS, *MANAGED_FILES, *sorted(extra_paths)):
         if (repo / rel).exists() or git_out(repo, "ls-files", "--", rel):
             paths.append(rel)
     return paths
@@ -3049,9 +3181,13 @@ def merge_versions(ctx: Context, rel: str, base: bytes, local: bytes, repo: byte
 def is_mergeable_path(item: dict[str, Any]) -> bool:
     """Plain config files. Shortcuts, themes, and code bundles merge their own way."""
     rel = item["path"]
+    # Extra files are never line-merged: a text merge of a TOML file can
+    # duplicate a [[table]] block both sides edited. Both-changed rows offer
+    # Keep local / Take repo instead.
     return (
         bool(item.get("portable", True))
         and rel != BINDINGS_REL
+        and not rel.startswith(EXTRA_FILES_ROOT + "/")
         and item.get("group") != "theme"
         and not is_bundled_path(rel)
         and not is_executable_payload(rel)
@@ -3815,7 +3951,7 @@ def inspect_repo(
         inventory = collect_inventory(ctx, repo, bin_names=bin_names)
     for item in inventory:
         wanted = item["local_exists"] if prefer_local else item["repo_exists"]
-        if item["group"] in {"hypr", "omarchy", "terminal"} and wanted:
+        if item["group"] in {"hypr", "omarchy", "terminal", "extra"} and wanted:
             configs.append(
                 {
                     "path": item["path"],
@@ -3900,6 +4036,35 @@ def git_status_fields(repo: Path, fetch_error: str | None = None) -> dict[str, A
     }
 
 
+def ensure_extra_files_no_merge(repo: Path) -> None:
+    """Make git stop on a conflict for files/ instead of merging their lines.
+
+    Two machines can each commit an extra file before either pulls (a failed
+    push, for one). A plain `git merge` would then combine both versions line
+    by line, which for TOML can duplicate a [[table]] block. `merge=binary`
+    in the clone's own info/attributes (never committed) turns that into an
+    ordinary conflict, settled with Keep local / Take incoming. It only
+    matters when both sides changed the file; a one-sided change still
+    merges cleanly.
+    """
+    if not declared_extra_files(repo):
+        return
+    rel = git_out(repo, "rev-parse", "--git-path", "info/attributes")
+    if not rel:
+        return
+    path = Path(rel) if Path(rel).is_absolute() else repo / rel
+    if path.is_symlink() or os.path.islink(path):
+        return
+    current = read_text(path) if path.is_file() else ""
+    if EXTRA_FILES_MERGE_ATTR in current.splitlines():
+        return
+    sep = "" if not current or current.endswith("\n") else "\n"
+    try:
+        atomic_write_text(path, f"{current}{sep}{EXTRA_FILES_MERGE_ATTR}\n", mode=0o644)
+    except OSError:
+        pass
+
+
 def integrate_remote(repo: Path, git_fields: dict[str, Any]) -> dict[str, Any]:
     """Pull origin into the clone whenever git can do it without a decision.
 
@@ -3911,6 +4076,7 @@ def integrate_remote(repo: Path, git_fields: dict[str, Any]) -> dict[str, Any]:
     if not git_fields["behind"] or git_fields["dirty"] or git_fields["conflicts"]:
         return git_fields
     target = git_fields["upstream"] or "FETCH_HEAD"
+    ensure_extra_files_no_merge(repo)
     if git_fields["ahead"]:
         ensure_git_identity(repo)
         args = ["merge", "--no-edit", target]
@@ -3993,6 +4159,9 @@ def annotate_diff(
             and not item["hidden"]
             and not is_bundled_path(item["path"])
             and not is_executable_payload(item["path"])
+            # The repo picks where an extra file lands on this machine, so
+            # incoming ones always wait for an explicit tick.
+            and item["group"] != "extra"
         )
         item["default_publish"] = default_publish_status(status) and item["local_exists"] and not item["hidden"]
         # A merge that touches no line both sides edited loses nothing: pick it.
@@ -4030,6 +4199,9 @@ def annotate_diff(
                 )
                 if merge_note:
                     sem_summary = f"{merge_note} · {sem_summary}" if sem_summary else merge_note
+                if item["group"] == "extra" and sem_summary != item["summary"]:
+                    # Keep the local path in view; "+3, -1 lines" alone does not say which file.
+                    sem_summary = f"{item['summary']} · {sem_summary}" if sem_summary else item["summary"]
                 item["semantic_summary"] = sem_summary
                 item["changes"] = changes
                 if sem_summary:
@@ -4212,6 +4384,7 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
     inventory = collect_inventory(ctx, repo, bin_names=bin_names)
     inspect = inspect_repo(ctx, repo, prefer_local=empty, bin_names=bin_names, inventory=inventory)
     diff = annotate_diff(ctx, repo, state, inventory=inventory)
+    _, config_warnings = extra_file_entries(ctx, repo)
     sync_state = rollup_sync_state(git_fields, diff["counts"], has_baseline=bool(state.get("file_hashes")))
     if empty:
         sync_state = "empty"
@@ -4243,6 +4416,7 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
         "hidden": state.get("hidden") or [],
         "hidden_count": len(state.get("hidden") or []),
         "plugin_version": PLUGIN_VERSION,
+        "config_warnings": config_warnings,
     }
     return ok(
         {
@@ -4373,6 +4547,23 @@ def cmd_disconnect(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     return ok({"disconnected": True, "deleted_clone": deleted})
 
 
+def check_extra_file_destination(
+    dir_fd: int, name: str, dst: Path, direction: str, dst_root: Path | None
+) -> None:
+    """Refuse to write an extra file over a symlink or folder, or (on Apply)
+    into a directory that has moved outside ~/.config since it was checked."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise SyncError(f"Refusing to replace {dst}: extra files must be regular files, not symlinks or folders.")
+    if direction == "apply" and dst_root is not None:
+        actual = Path(os.path.realpath(f"/proc/self/fd/{dir_fd}"))
+        if not actual.is_relative_to((dst_root / ".config").resolve()):
+            raise SyncError(f"Refusing to write {dst}: it resolves outside ~/.config.")
+
+
 def copy_mapped_file(
     item: dict[str, Any],
     direction: str,
@@ -4430,6 +4621,8 @@ def copy_mapped_file(
             ensure_parent(dst)
             dir_fd = os.open(str(dst.parent), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
             dst_name = dst.name
+        if item.get("group") == "extra":
+            check_extra_file_destination(dir_fd, dst_name, dst, direction, dst_root)
 
         def body(tmp_fd: int) -> None:
             remaining = MAX_SYNC_FILE_BYTES + 1
@@ -5162,7 +5355,7 @@ def publish_changes(
     strip_plugin_git_dirs(repo)
 
     ensure_git_identity(repo)
-    managed = managed_repo_paths(repo)
+    managed = managed_repo_paths(repo, extra_file_entries(ctx, repo)[0])
     if managed:
         # A scoped add, never a bare `git add -A`: the pathspec is the guard,
         # and it still stages deletions of tracked files under those paths.
@@ -5249,6 +5442,7 @@ def cmd_resync(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     git_fields = integrate_remote(repo, git_fields)
     if git_fields["behind"] and side == "repo":
         ensure_git_identity(repo)
+        ensure_extra_files_no_merge(repo)
         merge = run_git(repo, ["merge", "--no-edit", git_fields["upstream"] or "origin/" + (git_fields["branch"] or "main")], timeout=40, disk_root=repo)
         if merge.returncode != 0:
             conflicts = git_status_fields(repo).get("conflicts") or []
@@ -5345,6 +5539,7 @@ def cmd_pull(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         snap["pulled"] = False
         return snap
     ensure_git_identity(repo)
+    ensure_extra_files_no_merge(repo)
     result = run_git(repo, ["merge", "--no-edit", git_fields["upstream"] or "origin/" + git_fields["branch"]], timeout=40, disk_root=repo)
     if result.returncode != 0:
         conflicts = git_status_fields(repo).get("conflicts") or []
