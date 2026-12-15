@@ -1613,6 +1613,19 @@ Panel {
         wrapMode: Text.WordWrap
       }
 
+      Text {
+        // Problems in .omarchy-config.json, such as an extra_files entry
+        // that was ignored.
+        visible: !!(root.status && root.status.config_warnings && root.status.config_warnings.length)
+        width: parent.width
+        textFormat: Text.PlainText
+        text: visible ? "Config: " + root.status.config_warnings.join("\n") : ""
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
       Column {
         visible: root.hasReviewable
         width: parent.width

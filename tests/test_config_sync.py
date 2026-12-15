@@ -3869,6 +3869,306 @@ class PublishStagingTests(unittest.TestCase):
             self.assertEqual(git(repo, "status", "--porcelain").stdout.strip(), "")
 
 
+HERDR_REL = "files/herdr/config.toml"
+HERDR_LOCAL = ".config/herdr/config.toml"
+HERDR_TOML = (
+    "[ui]\n"
+    "theme = \"dark\"\n"
+    "\n"
+    "[[keys.command]]\n"
+    "key = \"g\"\n"
+    "run = \"lazygit\"\n"
+    "\n"
+    "[[keys.command]]\n"
+    "key = \"n\"\n"
+    "run = \"~/.local/bin/herdr-notes\"\n"
+    "\n"
+    "[layout]\n"
+    "split = \"vertical\"\n"
+)
+
+
+def write_marker(repo: Path, **fields: object) -> None:
+    data = {"format": cs.MARKER_FORMAT, "version": 1}
+    data.update(fields)
+    write(repo / cs.MARKER_NAME, json.dumps(data, indent=2) + "\n")
+
+
+class ExtraFilesTests(unittest.TestCase):
+    """`extra_files` in .omarchy-config.json syncs single files under ~/.config."""
+
+    HERDR = [{"repo": HERDR_REL, "local": HERDR_LOCAL}]
+
+    def _linked(self, env: TempHome, *, local_text: str | None = HERDR_TOML, **marker: object) -> Path:
+        repo = make_config_repo(env.home / "cfg")
+        write_marker(repo, extra_files=self.HERDR, **marker)
+        commit_all(repo, "declare herdr")
+        if local_text is not None:
+            write(env.home / HERDR_LOCAL, local_text)
+        snap = cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+        self.assertTrue(snap["ok"], snap)
+        return repo
+
+    def _row(self, env: TempHome, rel: str = HERDR_REL) -> dict:
+        snap = cs.cmd_snapshot(env.ctx, argparse_ns())
+        self.assertTrue(snap["ok"], snap)
+        return next(f for f in snap["diff"]["files"] if f["path"] == rel)
+
+    def test_validation_keeps_good_entries_and_warns_about_the_rest(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            cfg = env.home / ".config"
+            write(cfg / "real" / "conf", "x = 1\n")
+            (cfg / "linked").mkdir(parents=True)
+            (cfg / "linked" / "conf").symlink_to(cfg / "real" / "conf")
+            (cfg / "somedir").mkdir()
+            elsewhere = env.home / "elsewhere"
+            elsewhere.mkdir()
+            (cfg / "escape").symlink_to(elsewhere, target_is_directory=True)
+            write_marker(repo, extra_files=[
+                {"repo": HERDR_REL, "local": HERDR_LOCAL},                      # kept
+                {"repo": "files/abs", "local": "/etc/passwd"},                  # absolute
+                {"repo": "files/up", "local": ".config/../.ssh/config"},        # ..
+                {"repo": "files/dot", "local": ".config/./wt/config"},          # not canonical
+                {"repo": "files/share", "local": ".local/share/x.conf"},        # outside ~/.config
+                {"repo": "files/tilde", "local": "~/.config/wt/config"},        # ~ is not expanded
+                {"repo": "files/link", "local": ".config/linked/conf"},         # symlink local
+                {"repo": "files/dir", "local": ".config/somedir"},              # directory local
+                {"repo": "files/esc", "local": ".config/escape/conf"},          # resolves outside
+                {"repo": "files/dup", "local": HERDR_LOCAL},                    # duplicate local
+                {"repo": HERDR_REL, "local": ".config/other/conf"},             # duplicate repo
+                {"repo": "files/herdr/config.toml/x", "local": ".config/x/y"},  # nests in a repo path
+                {"repo": "files/hypr", "local": ".config/hypr/hyprland.conf"},  # managed: hypr
+                {"repo": "files/om", "local": ".config/omarchy/shell.json"},    # managed: omarchy
+                {"repo": "files/kitty", "local": ".config/kitty/kitty.conf"},   # managed: terminal
+                {"repo": "hypr/evil.lua", "local": ".config/wt/config"},        # repo not under files/
+                {"repo": "files/../hypr/x", "local": ".config/wt/config"},      # repo ..
+                "files/herdr.toml",                                             # not an object
+            ])
+            entries, warnings = cs.extra_file_entries(env.ctx, repo)
+            self.assertEqual(entries, {HERDR_REL: HERDR_LOCAL})
+            self.assertEqual(len(warnings), 17, warnings)
+            joined = "\n".join(warnings)
+            self.assertIn("~/.config/linked/conf is a symlink", joined)
+            self.assertIn("~/.config/somedir is not a regular file", joined)
+            self.assertIn("~/.config/escape/conf resolves outside ~/.config", joined)
+            self.assertIn("~/.config/hypr/hyprland.conf is already synced", joined)
+            self.assertIn("~/.config/kitty/kitty.conf is already synced", joined)
+            self.assertIn("listed more than once", joined)
+
+            # The panel gets the warnings; the bad entries never reach the inventory.
+            commit_all(repo, "extra files")
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            snap = cs.cmd_snapshot(env.ctx, argparse_ns())
+            self.assertEqual(snap["status"]["config_warnings"], warnings)
+            extra_paths = [f["path"] for f in snap["diff"]["files"] if f["path"].startswith("files/")]
+            self.assertEqual(extra_paths, [])  # herdr exists on neither side yet
+
+    def test_extra_files_must_be_a_list(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            write_marker(repo, extra_files={"repo": HERDR_REL, "local": HERDR_LOCAL})
+            entries, warnings = cs.extra_file_entries(env.ctx, repo)
+            self.assertEqual(entries, {})
+            self.assertEqual(len(warnings), 1)
+            write_marker(repo)
+            self.assertEqual(cs.extra_file_entries(env.ctx, repo), ({}, []))
+
+    def test_symlink_local_is_never_read_or_replaced(self) -> None:
+        with TempHome() as env:
+            target = env.home / ".config" / "dotfiles" / "herdr.toml"
+            write(target, "mine\n")
+            local = env.home / HERDR_LOCAL
+            local.parent.mkdir(parents=True)
+            local.symlink_to(target)
+            repo = self._linked(env, local_text=None)
+            write(repo / HERDR_REL, HERDR_TOML)
+            commit_all(repo, "herdr")
+            snap = cs.cmd_snapshot(env.ctx, argparse_ns())
+            self.assertNotIn(HERDR_REL, [f["path"] for f in snap["diff"]["files"]])
+            self.assertTrue(any("is a symlink" in w for w in snap["status"]["config_warnings"]))
+            ap = cs.cmd_apply(env.ctx, argparse_ns(explicit=True, files=HERDR_REL))
+            self.assertTrue(ap["ok"], ap)
+            self.assertNotIn(HERDR_REL, ap["applied"])
+            self.assertTrue(local.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), "mine\n")
+
+            # The copy itself refuses a symlink or folder that appears after the scan.
+            item = {
+                "path": HERDR_REL, "group": "extra",
+                "local_path": str(local), "repo_path": str(repo / HERDR_REL),
+            }
+            with self.assertRaises(cs.SyncError):
+                cs.copy_mapped_file(item, "apply", src_root=repo, dst_root=env.home)
+            self.assertTrue(local.is_symlink())
+            local.unlink()
+            local.mkdir()
+            with self.assertRaises(cs.SyncError):
+                cs.copy_mapped_file(item, "apply", src_root=repo, dst_root=env.home)
+
+    def test_publish_on_one_machine_apply_on_another(self) -> None:
+        with TempHome() as a, TempHome() as b:
+            source = make_config_repo(a.home / "source")
+            write_marker(source, extra_files=self.HERDR)
+            commit_all(source, "declare herdr")
+            origin = a.home / "origin.git"
+            subprocess.run(["git", "clone", "--bare", str(source), str(origin)], check=True, capture_output=True, env=git_test_env())
+
+            write(a.home / HERDR_LOCAL, HERDR_TOML)
+            snap_a = cs.cmd_connect(a.ctx, argparse_ns(args=[f"file://{origin}"]))
+            self.assertTrue(snap_a["ok"], snap_a)
+            row = next(f for f in snap_a["diff"]["files"] if f["path"] == HERDR_REL)
+            self.assertEqual(row["status"], "added-local")
+            self.assertTrue(row["default_publish"])
+            self.assertEqual(row["group"], "extra")
+            self.assertTrue(row["summary"].startswith("Extra file: ~/.config/herdr/config.toml"), row["summary"])
+            pub = cs.cmd_publish(a.ctx, argparse_ns(push=True))
+            self.assertTrue(pub["ok"], pub)
+            self.assertIn(HERDR_REL, pub["published"])
+            self.assertTrue(pub["pushed"], pub)
+            committed = git(Path(snap_a["status"]["clone_path"]), "show", "--name-only", "--pretty=format:", "HEAD").stdout.split()
+            self.assertIn(HERDR_REL, committed)
+
+            snap_b = cs.cmd_connect(b.ctx, argparse_ns(args=[f"file://{origin}"]))
+            self.assertTrue(snap_b["ok"], snap_b)
+            row = next(f for f in snap_b["diff"]["files"] if f["path"] == HERDR_REL)
+            self.assertEqual(row["status"], "added-repo")
+            self.assertIn('+theme = "dark"', row["preview"])
+            # The repo picks where an extra file lands, so it is never pre-ticked.
+            self.assertFalse(row["default_apply"])
+            self.assertIn({"path": HERDR_REL, "summary": "Extra file: ~/.config/herdr/config.toml",
+                           "portable": True, "group": "extra"}, snap_b["inspect"]["configs"])
+            ap = cs.cmd_apply(b.ctx, argparse_ns(explicit=True, files=HERDR_REL))
+            self.assertTrue(ap["ok"], ap)
+            self.assertEqual(ap["applied"], [HERDR_REL])
+            self.assertEqual((b.home / HERDR_LOCAL).read_text(encoding="utf-8"), HERDR_TOML)
+            self.assertEqual(self._row(b)["status"], "identical")
+
+            # An edit on B comes back to A as a reviewed incoming change, with a backup.
+            write(b.home / HERDR_LOCAL, HERDR_TOML.replace("dark", "light"))
+            pub = cs.cmd_publish(b.ctx, argparse_ns(explicit=True, files=HERDR_REL, push=True))
+            self.assertTrue(pub["pushed"], pub)
+            cs.cmd_snapshot(a.ctx, argparse_ns(fetch=True))
+            row = self._row(a)
+            self.assertEqual(row["status"], "repo")
+            self.assertIn('+theme = "light"', row["preview"])
+            ap = cs.cmd_apply(a.ctx, argparse_ns(explicit=True, files=HERDR_REL))
+            self.assertTrue(ap["ok"], ap)
+            self.assertIn("light", (a.home / HERDR_LOCAL).read_text(encoding="utf-8"))
+            self.assertIn("dark", (Path(ap["backup_dir"]) / HERDR_REL).read_text(encoding="utf-8"))
+
+    def test_machine_local_extra_file_is_not_applied(self) -> None:
+        with TempHome() as env:
+            repo = self._linked(env, local_text="mine\n", machine_local=[HERDR_REL])
+            write(repo / HERDR_REL, HERDR_TOML)
+            commit_all(repo, "herdr")
+            row = self._row(env)
+            self.assertFalse(row["portable"])
+            self.assertEqual(row["status"], "machine")
+            self.assertFalse(row["default_apply"])
+            ap = cs.cmd_apply(env.ctx, argparse_ns(explicit=True, files=HERDR_REL))
+            self.assertNotIn(HERDR_REL, ap.get("applied", []))
+            self.assertEqual((env.home / HERDR_LOCAL).read_text(encoding="utf-8"), "mine\n")
+
+    def test_both_sides_changed_is_pick_a_side_not_a_merge(self) -> None:
+        with TempHome() as env:
+            repo = self._linked(env)
+            pub = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files=HERDR_REL))
+            self.assertTrue(pub["ok"], pub)
+            local = env.home / HERDR_LOCAL
+            # Edits to different lines that a line merge would happily combine.
+            write(local, HERDR_TOML.replace('theme = "dark"', 'theme = "light"'))
+            write(repo / HERDR_REL, HERDR_TOML.replace('split = "vertical"', 'split = "horizontal"'))
+            commit_all(repo, "other machine")
+
+            row = self._row(env)
+            self.assertEqual(row["status"], "both")
+            self.assertFalse(row["mergeable"])
+            self.assertEqual(row["default_side"], "")
+            self.assertFalse(row["default_apply"])
+
+            # A --merge request is ignored; default Apply refuses to guess.
+            ap = cs.cmd_apply(env.ctx, argparse_ns(explicit=True, files="", merge=[HERDR_REL]))
+            self.assertEqual(ap["message"], "Nothing to apply.")
+            with self.assertRaises(cs.SyncError):
+                cs.cmd_apply(env.ctx, argparse_ns())
+
+            # Take repo: the repo's file, byte for byte, not a combination.
+            ap = cs.cmd_apply(env.ctx, argparse_ns(explicit=True, files=HERDR_REL))
+            self.assertTrue(ap["ok"], ap)
+            text = local.read_text(encoding="utf-8")
+            self.assertEqual(text, (repo / HERDR_REL).read_text(encoding="utf-8"))
+            self.assertIn('theme = "dark"', text)
+            self.assertEqual(text.count("[[keys.command]]"), 2)
+
+    def test_git_level_divergence_stops_on_a_conflict(self) -> None:
+        with TempHome() as env:
+            source = make_config_repo(env.home / "source")
+            write_marker(source, extra_files=self.HERDR)
+            write(source / HERDR_REL, HERDR_TOML)
+            commit_all(source, "herdr")
+            origin = env.home / "origin.git"
+            subprocess.run(["git", "clone", "--bare", str(source), str(origin)], check=True, capture_output=True, env=git_test_env())
+            snap = cs.cmd_connect(env.ctx, argparse_ns(args=[f"file://{origin}"]))
+            clone = Path(snap["status"]["clone_path"])
+            # This machine committed an edit but never pushed it.
+            write(clone / HERDR_REL, HERDR_TOML.replace('theme = "dark"', 'theme = "light"'))
+            commit_all(clone, "this machine")
+            # The other machine pushed an edit to different lines.
+            other = env.home / "other"
+            subprocess.run(["git", "clone", str(origin), str(other)], check=True, capture_output=True, env=git_test_env())
+            write(other / HERDR_REL, HERDR_TOML.replace('split = "vertical"', 'split = "horizontal"'))
+            commit_all(other, "other machine")
+            git(other, "push", "origin", "main")
+
+            snap = cs.cmd_snapshot(env.ctx, argparse_ns(fetch=True))
+            self.assertEqual(snap["status"]["conflicts"], [HERDR_REL])
+            resolved = cs.cmd_resolve(env.ctx, argparse_ns(args=[HERDR_REL], side="theirs"))
+            self.assertEqual(resolved["remaining_conflicts"], [])
+            text = (clone / HERDR_REL).read_text(encoding="utf-8")
+            self.assertIn('split = "horizontal"', text)
+            self.assertIn('theme = "dark"', text)
+            self.assertNotIn("<<<<<<<", text)
+            attrs = git(clone, "rev-parse", "--git-path", "info/attributes").stdout.strip()
+            self.assertNotIn(cs.EXTRA_FILES_MERGE_ATTR, git(clone, "show", "HEAD:.gitattributes", check=False).stdout)
+            self.assertIn(cs.EXTRA_FILES_MERGE_ATTR, (clone / attrs).read_text(encoding="utf-8"))
+
+    def test_helper_named_in_an_extra_file_is_offered(self) -> None:
+        with TempHome() as env:
+            write(env.ctx.local_bin / "herdr-notes", "#!/bin/bash\necho notes\n")
+            write(env.ctx.local_bin / "pip", "#!/bin/bash\necho noise\n")
+            self._linked(env)
+            snap = cs.cmd_snapshot(env.ctx, argparse_ns())
+            paths = [f["path"] for f in snap["diff"]["files"]]
+            self.assertIn("bin/herdr-notes", paths)
+            self.assertNotIn("bin/pip", paths)
+
+    def test_helper_named_in_the_repo_copy_is_offered(self) -> None:
+        with TempHome() as env:
+            write(env.ctx.local_bin / "herdr-notes", "#!/bin/bash\necho notes\n")
+            repo = self._linked(env, local_text=None)
+            write(repo / HERDR_REL, HERDR_TOML)
+            commit_all(repo, "herdr")
+            self.assertIn("herdr-notes", cs.collect_bin_names(env.ctx, repo))
+
+    def test_publish_stages_declared_files_only(self) -> None:
+        with TempHome() as env:
+            repo = self._linked(env)
+            write(repo / "files" / "scratch.txt", "not declared\n")
+            pub = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files=HERDR_REL))
+            self.assertTrue(pub["committed"], pub)
+            managed = cs.managed_repo_paths(repo, cs.extra_file_entries(env.ctx, repo)[0])
+            self.assertIn(HERDR_REL, managed)
+            self.assertNotIn("files", managed)
+            committed = git(repo, "show", "--name-only", "--pretty=format:", "HEAD").stdout.split()
+            self.assertIn(HERDR_REL, committed)
+            self.assertNotIn("files/scratch.txt", committed)
+
+    def test_summary_names_the_local_path(self) -> None:
+        self.assertEqual(cs.summary_for(HERDR_REL, HERDR_LOCAL), "Extra file: ~/.config/herdr/config.toml")
+        self.assertEqual(cs.summary_for(HERDR_REL), f"Extra file: {HERDR_REL}")
+
+
 class BackupNameTests(unittest.TestCase):
     """Save and editor leftovers never travel between machines."""
 

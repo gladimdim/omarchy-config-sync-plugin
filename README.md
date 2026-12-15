@@ -78,10 +78,38 @@ State lives in `~/.local/share/omarchy-config-sync/` so applying `shell.json` do
 | `plugins/*` | `~/.config/omarchy/plugins/` for plugins that are **not** git checkouts, file by file (skips this plugin; shebang/ELF helpers keep the execute bit) |
 | `bin/*` | `~/.local/bin/` (scripts already in the repo, plus local helpers named by bindings, hooks, or plugins) |
 | `terminals/alacritty.toml` etc. | matching terminal config files |
+| `files/*` | single files under `~/.config/` you list in `extra_files` (see [Extra files](#extra-files)) |
 
 **Publish** only stages the paths in this table. Anything else you keep in the clone — a note, a tool's cache folder — stays untracked.
 
 Leftovers from a save, a copy, or an editor — `*.bak`, `*.bak.1`, `*.bak-old`, `*.backup`, `*.orig`, `*.old`, `*~`, `*.swp`, `*.swo` — are skipped.
+
+### Extra files
+
+To sync another config file the table above does not cover, list it in the repo's `.omarchy-config.json` under `extra_files`. For example, the config of herdr, a terminal multiplexer:
+
+```json
+{
+  "extra_files": [
+    { "repo": "files/herdr/config.toml", "local": ".config/herdr/config.toml" }
+  ]
+}
+```
+
+- `repo` is where the file lives in the repo. It must be under `files/`.
+- `local` is relative to your home folder and must stay under `~/.config/`.
+
+Each file then works like a terminal config: Publish sends it, Apply writes it (with a backup), and Changes shows the diff, labeled `Extra file: ~/.config/herdr/config.toml`. Incoming extra files are never ticked for you, because the repo chooses where they land. A `~/.local/bin` helper the file names is offered under **Helper scripts**, the same as one named by a Hyprland binding. Add a `files/...` path to `machine_local` to keep it on one machine.
+
+Limits:
+
+- Single regular files only. A `local` that is a symlink or a folder is refused, both when reading and when writing.
+- Only paths under `~/.config/`. Absolute paths, `..`, and paths that resolve outside `~/.config/` through a symlinked folder are refused.
+- No path Config Sync already manages (`~/.config/hypr/`, `~/.config/omarchy/`, the terminal configs).
+- No merge. When both machines changed the file, pick **Keep local** or **Take repo**. A line merge of a TOML file can duplicate a `[[table]]` block. If git itself has to combine two commits to the file, it stops on a conflict instead (Config Sync adds `/files/** merge=binary` to the clone's `.git/info/attributes`).
+- No command runs after a file is applied. A command named in a shared repo file would run code from that repo on every machine, so Config Sync leaves that to you.
+
+An entry that breaks a rule, or repeats another entry's `repo` or `local`, is ignored and listed under **Config:** in the panel. The other entries still sync.
 
 ### Git-installed plugins
 
