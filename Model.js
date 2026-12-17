@@ -467,6 +467,27 @@ function pluginActionTip(action) {
   return "Open Omarchy's plugin installer in a terminal"
 }
 
+function installablePluginIds(items) {
+  var list = items || []
+  var out = []
+  var seen = {}
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i]
+    if (!item) continue
+    var id = ""
+    if (item.kind === "l" && item.action === "install") {
+      id = String(item.itemId || "")
+    } else if (item.git && !item.installed && String(item.source || "") !== "") {
+      id = String(item.id || "")
+    }
+    if (id && !seen[id]) {
+      seen[id] = true
+      out.push(id)
+    }
+  }
+  return out
+}
+
 // Repo URL field: a local path, HTTPS/SSH URL, or owner/repo never needs more.
 var REPO_URL_LIMIT = 1024
 
