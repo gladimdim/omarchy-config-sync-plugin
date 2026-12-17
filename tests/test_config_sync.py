@@ -3821,31 +3821,206 @@ class PublishStagingTests(unittest.TestCase):
             self.assertFalse((repo / "plugins" / pid).exists())
             self.assertEqual(git(repo, "status", "--porcelain").stdout.strip(), "")
 
-    def test_managed_paths_are_the_mapped_roots(self) -> None:
+    def test_publish_stage_paths_excludes_skipped_and_directories(self) -> None:
         with TempHome() as env:
             repo = self._linked(env)
+            write(repo / "hypr" / "looknfeel.lua.bak", "bak\n")
+            write(repo / "hypr" / "monitors.local.lua", "local\n")
+            candidates = [
+                ".omarchy-config.json",
+                "plugins.json",
+                "hypr",
+                "plugins",
+                "hypr/looknfeel.lua",
+                "hypr/looknfeel.lua.bak",
+                "hypr/bindings.lua~",
+                "hypr/.hidden.lua",
+                "omarchy/.git/config",
+                "plugins/demo.widget/Main.qml.swp",
+                "hypr/monitors.local.lua",
+                "../escape.lua",
+            ]
             self.assertEqual(
-                cs.managed_repo_paths(repo),
-                ["hypr", "omarchy", "terminals", "plugins", "bin"],
+                cs.publish_stage_paths(repo, candidates),
+                [".omarchy-config.json", "hypr/looknfeel.lua", "plugins.json"],
             )
-            # A root emptied on disk is still staged when git tracks it, so
-            # removing the last file under it still reaches the commit.
-            shutil.rmtree(repo / "bin")
-            self.assertIn("bin", cs.managed_repo_paths(repo))
-            # A hand-edited file at the repo root is not managed.
-            self.assertNotIn("apply.sh", cs.managed_repo_paths(repo))
-            write(repo / "notes.txt", "scratch\n")
-            self.assertNotIn("notes.txt", cs.managed_repo_paths(repo))
 
-    def test_commit_gate_reads_the_index_not_the_worktree(self) -> None:
+    def test_backups_and_unselected_files_in_managed_dirs_are_not_committed(self) -> None:
         with TempHome() as env:
             repo = self._linked(env)
-            # An untracked file and an unstaged edit are not commit material.
-            write(repo / "notes.txt", "scratch\n")
-            write(repo / "hypr" / "looknfeel.lua", "hl.decoration({ rounding = 1 })\n")
-            self.assertFalse(cs.has_staged_changes(repo))
-            git(repo, "add", "hypr/looknfeel.lua")
-            self.assertTrue(cs.has_staged_changes(repo))
+            write(repo / "hypr" / "input.lua", "hl.input({ kb_layout = 'us' })\n")
+            commit_all(repo, "add input")
+
+            # Backups and unselected files inside managed directories, plus an unstaged edit.
+            write(repo / "hypr" / "looknfeel.lua.bak", "backup\n")
+            write(repo / "hypr" / "bindings.lua~", "tilde backup\n")
+            write(repo / "plugins" / "demo.widget" / "Main.qml.backup", "plugin backup\n")
+            write(repo / "hypr" / "scratch.txt", "scratch\n")
+            write(repo / "hypr" / "unselected.lua", "hl.general({})\n")
+            write(repo / "hypr" / "input.lua", "hl.input({ kb_layout = 'ua' })\n")
+
+            write(env.home / ".config" / "hypr" / "looknfeel.lua", "hl.decoration({ rounding = 4 })\n")
+            pub = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files="hypr/looknfeel.lua"))
+            self.assertTrue(pub["ok"], pub)
+            self.assertTrue(pub["committed"])
+
+            committed = set(git(repo, "show", "--name-only", "--pretty=format:", "HEAD").stdout.splitlines())
+            self.assertEqual(committed, {".omarchy-config.json", "hypr/looknfeel.lua"})
+            for untouched in (
+                "hypr/looknfeel.lua.bak",
+                "hypr/bindings.lua~",
+                "plugins/demo.widget/Main.qml.backup",
+                "hypr/scratch.txt",
+                "hypr/unselected.lua",
+                "hypr/input.lua",
+            ):
+                self.assertNotIn(untouched, committed)
+                self.assertTrue((repo / untouched).is_file())
+            self.assertEqual(git(repo, "diff", "--cached", "--name-only").stdout.strip(), "")
+
+    def test_unrelated_staged_changes_are_preserved_and_not_committed(self) -> None:
+        with TempHome() as env:
+            repo = self._linked(env)
+            write(repo / "gone.txt", "delete me\n")
+            commit_all(repo, "add file for deletion test")
+            write(env.home / ".config" / "hypr" / "deleted.lua", "bye\n")
+            seed_del = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files="hypr/deleted.lua"))
+            self.assertTrue(seed_del["ok"], seed_del)
+            (env.home / ".config" / "hypr" / "deleted.lua").unlink()
+
+            # Stage unrelated changes: outside and inside managed dirs, plus a backup.
+            write(repo / "notes.txt", "staged note\n")
+            write(repo / "apply.sh", "#!/usr/bin/env bash\necho modified\n")
+            (repo / "gone.txt").unlink()
+            write(repo / "hypr" / "other.lua", "hl.other({})\n")
+            write(repo / "hypr" / "looknfeel.lua.bak", "staged backup\n")
+            git(repo, "add", "notes.txt", "apply.sh", "hypr/other.lua", "hypr/looknfeel.lua.bak")
+            git(repo, "rm", "gone.txt")
+
+            # Publish one modified file and one intentional deletion.
+            write(env.home / ".config" / "hypr" / "looknfeel.lua", "hl.decoration({ rounding = 12 })\n")
+            pub = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files="hypr/looknfeel.lua,hypr/deleted.lua"))
+            self.assertTrue(pub["ok"], pub)
+            self.assertTrue(pub["committed"])
+            self.assertEqual(pub["removed"], ["hypr/deleted.lua"])
+
+            head_status = set(git(repo, "show", "--name-status", "--pretty=format:", "HEAD").stdout.splitlines())
+            self.assertEqual(
+                head_status,
+                {
+                    "D\thypr/deleted.lua",
+                    "M\thypr/looknfeel.lua",
+                },
+            )
+
+            staged_after = set(git(repo, "diff", "--cached", "--name-status").stdout.splitlines())
+            self.assertEqual(
+                staged_after,
+                {
+                    "A\tnotes.txt",
+                    "M\tapply.sh",
+                    "D\tgone.txt",
+                    "A\thypr/other.lua",
+                    "A\thypr/looknfeel.lua.bak",
+                },
+            )
+
+    def test_unrelated_staged_changes_do_not_trigger_empty_publish_commit(self) -> None:
+        with TempHome() as env:
+            repo = self._linked(env)
+            # First publish creates .omarchy-config.json so the second publish has no generated diff.
+            write(env.home / ".config" / "hypr" / "looknfeel.lua", "hl.decoration({ rounding = 8 })\n")
+            first = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files="hypr/looknfeel.lua"))
+            self.assertTrue(first["ok"], first)
+            head_before = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            # Stage an unrelated file, and make an unstaged edit to looknfeel.lua in the repo
+            # while local still matches HEAD. Publishing restores looknfeel.lua to HEAD.
+            write(repo / "notes.txt", "staged note\n")
+            git(repo, "add", "notes.txt")
+            write(repo / "hypr" / "looknfeel.lua", "hl.decoration({ rounding = 99 })\n")
+
+            pub = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files="hypr/looknfeel.lua"))
+            self.assertTrue(pub["ok"], pub)
+            self.assertFalse(pub["committed"])
+            self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), head_before)
+            self.assertEqual(git(repo, "diff", "--cached", "--name-status").stdout.strip(), "A\tnotes.txt")
+
+    def test_initial_unborn_commit_preserves_unrelated_staged_changes(self) -> None:
+        with TempHome() as env:
+            repo = env.home / "unborn"
+            init_repo(repo)
+            write(repo / "notes.txt", "staged before first publish\n")
+            git(repo, "add", "notes.txt")
+            write(repo / ".omarchy-config.json", json.dumps({"format": cs.MARKER_FORMAT, "version": 1}) + "\n")
+            write(repo / "hypr" / "looknfeel.lua", "hl.decoration({ rounding = 3 })\n")
+            write(repo / "hypr" / "looknfeel.lua.bak", "bak\n")
+
+            to_commit = cs.stage_publish_paths(
+                repo,
+                [".omarchy-config.json", "hypr/looknfeel.lua", "hypr/looknfeel.lua.bak"],
+            )
+            self.assertEqual(to_commit, [".omarchy-config.json", "hypr/looknfeel.lua"])
+            cs.commit_staged_paths(repo, to_commit, "initial sync")
+
+            committed = set(git(repo, "show", "--name-only", "--pretty=format:", "HEAD").stdout.splitlines())
+            self.assertEqual(committed, {".omarchy-config.json", "hypr/looknfeel.lua"})
+            status = git(repo, "status", "--porcelain", "--untracked-files=all").stdout.splitlines()
+            self.assertIn("A  notes.txt", status)
+            self.assertIn("?? hypr/looknfeel.lua.bak", status)
+
+    def test_removed_vendored_plugin_preserves_backups_and_unrelated_staged(self) -> None:
+        pid = "acme.weather"
+        source = "https://github.com/acme/omarchy-weather.git"
+        with TempHome() as env:
+            repo = self._linked(env)
+            write(repo / "plugins" / pid / "manifest.json", json.dumps({"id": pid, "name": "Weather", "version": "1.0.0"}))
+            write(repo / "plugins" / pid / "Main.qml", "import QtQuick\nItem { /* 1.0.0 */ }\n")
+            commit_all(repo, "vendored weather 1.0.0")
+            make_git_plugin(env.ctx.config_plugins / pid, pid, "1.1.0", source)
+
+            write(repo / "notes.txt", "staged note\n")
+            git(repo, "add", "notes.txt")
+            write(repo / "plugins" / "demo.widget" / "Main.qml.backup", "backup\n")
+
+            pub = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files="", list_plugin=[pid]))
+            self.assertTrue(pub["ok"], pub)
+            self.assertEqual(pub["plugin_list"], [pid])
+            self.assertTrue(pub["committed"])
+
+            name_status = set(git(repo, "show", "--name-status", "--pretty=format:", "HEAD").stdout.splitlines())
+            self.assertEqual(
+                name_status,
+                {
+                    "A\t.omarchy-config.json",
+                    "A\tplugins.json",
+                    f"D\tplugins/{pid}/Main.qml",
+                    f"D\tplugins/{pid}/manifest.json",
+                },
+            )
+            self.assertEqual(git(repo, "diff", "--cached", "--name-status").stdout.strip(), "A\tnotes.txt")
+            self.assertTrue((repo / "plugins" / "demo.widget" / "Main.qml.backup").is_file())
+
+    def test_special_characters_in_published_path(self) -> None:
+        with TempHome() as env:
+            repo = self._linked(env)
+            rel = "omarchy/branding/note [1] тест.txt"
+            write(env.home / ".config" / rel, "hello\n")
+            write(repo / "notes.txt", "unrelated staged\n")
+            git(repo, "add", "notes.txt")
+
+            pub = cs.cmd_publish(env.ctx, argparse_ns(explicit=True, files=rel))
+            self.assertTrue(pub["ok"], pub)
+            self.assertTrue(pub["committed"])
+            self.assertIn(rel, pub["published"])
+
+            committed = {
+                p
+                for p in git(repo, "show", "--name-only", "--pretty=format:", "-z", "HEAD").stdout.split("\0")
+                if p
+            }
+            self.assertEqual(committed, {".omarchy-config.json", rel})
+            self.assertEqual(git(repo, "diff", "--cached", "--name-status").stdout.strip(), "A\tnotes.txt")
 
     def test_emptying_a_managed_root_still_commits_the_deletion(self) -> None:
         with TempHome() as env:

@@ -28,7 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 PLUGIN_ID = "gladimdim.config-sync"
 STATE_VERSION = 1
@@ -1850,13 +1850,14 @@ def remove_vendored_plugin(repo: Path, plugin_id: str) -> bool:
     return True
 
 
-def publish_plugin_list(ctx: Context, repo: Path, rows: list[dict[str, Any]]) -> list[str]:
+def publish_plugin_list(ctx: Context, repo: Path, rows: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     """Write the chosen rows into plugins.json and drop their vendored copies."""
     if not rows:
-        return []
+        return [], []
     entries = repo_plugin_list(repo)
     local = local_plugin_list(ctx)
     touched: list[str] = []
+    removed_paths: list[str] = []
     for row in rows:
         pid = row["id"]
         if row.get("removal"):
@@ -1871,11 +1872,12 @@ def publish_plugin_list(ctx: Context, repo: Path, rows: list[dict[str, Any]]) ->
             entries[pid] = entry
         else:
             continue
-        remove_vendored_plugin(repo, pid)
+        if remove_vendored_plugin(repo, pid):
+            removed_paths.extend(tracked_paths_under(repo, f"plugins/{pid}/"))
         touched.append(pid)
     if touched:
         write_plugin_list(repo, entries)
-    return touched
+    return touched, removed_paths
 
 
 def launch_omarchy_terminal(command: str) -> bool:
@@ -2066,34 +2068,112 @@ def collect_inventory(
     return [items[k] for k in sorted(items)]
 
 
-# Repo roots collect_inventory maps from this machine, plus the two files
-# Config Sync writes itself. Everything else in the clone belongs to the user.
-MANAGED_ROOTS = ("hypr", "omarchy", "terminals", "plugins", "bin")
-MANAGED_FILES = (MARKER_NAME, PLUGIN_LIST_REL)
+GENERATED_REPO_FILES = (MARKER_NAME, PLUGIN_LIST_REL)
+GIT_PATHSPEC_CHUNK = 500
 
 
-def managed_repo_paths(repo: Path) -> list[str]:
-    """The repo paths a Publish may stage.
+def _git_paths_nul(repo: Path, base_args: list[str], paths: list[str]) -> list[str]:
+    """Run a NUL-delimited git path query in bounded chunks and return unique paths."""
+    found: list[str] = []
+    for i in range(0, len(paths), GIT_PATHSPEC_CHUNK):
+        chunk = paths[i : i + GIT_PATHSPEC_CHUNK]
+        result = run_git(repo, ["--literal-pathspecs", *base_args, "--", *chunk])
+        if result.returncode != 0:
+            continue
+        for p in result.stdout.split("\0"):
+            if p:
+                found.append(p)
+    return list(dict.fromkeys(found))
 
-    Staging this list instead of `git add -A` keeps anything else that lives in
-    the clone — a tool's cache folder, a scratch note — out of the commit. A
-    root stays listed while it exists or while git still tracks something under
-    it, so deleting the last file under a root is still staged as a removal.
-    """
-    paths = []
-    for rel in (*MANAGED_ROOTS, *MANAGED_FILES):
-        if (repo / rel).exists() or git_out(repo, "ls-files", "--", rel):
-            paths.append(rel)
-    return paths
+
+def tracked_paths_under(repo: Path, prefix: str) -> list[str]:
+    """Return tracked index and HEAD paths under a directory prefix."""
+    norm = prefix if prefix.endswith("/") else prefix + "/"
+    indexed = _git_paths_nul(repo, ["ls-files", "-z"], [norm])
+    committed = _git_paths_nul(repo, ["ls-tree", "-r", "--name-only", "-z", "HEAD"], [norm])
+    return sorted(set(indexed) | set(committed))
 
 
-def has_staged_changes(repo: Path) -> bool:
-    """True when the index holds a change the next commit would carry.
+def is_skipped_repo_path(rel: str) -> bool:
+    """True when a repo-relative path is a backup, dotfile, local overlay, or unsafe."""
+    if rel in GENERATED_REPO_FILES:
+        return False
+    if not validate_safe_rel_path(rel):
+        return True
+    parts = Path(rel).parts
+    if not parts:
+        return True
+    for segment in parts[:-1]:
+        if segment in SKIP_DIR_NAMES or segment.startswith("."):
+            return True
+    name = parts[-1]
+    if name.startswith(".") or is_skipped_file(name):
+        return True
+    return is_local_overlay_rel(rel)
 
-    `git status` also reports untracked files and tracked-but-unstaged edits,
-    so it cannot answer this now that staging is limited to managed paths.
-    """
-    return bool(git_out(repo, "diff", "--cached", "--name-only"))
+
+def publish_stage_paths(repo: Path, paths: Iterable[str]) -> list[str]:
+    """Filter candidate Publish paths to exact non-directory, non-skipped paths."""
+    out: list[str] = []
+    for rel in sorted(set(paths)):
+        if is_skipped_repo_path(rel):
+            continue
+        if (repo / rel).is_dir():
+            continue
+        out.append(rel)
+    return out
+
+
+def staged_changes_for_paths(repo: Path, paths: Iterable[str]) -> list[str]:
+    """Return subset of given paths that currently have staged changes in the index."""
+    checked = list(dict.fromkeys(paths))
+    if not checked:
+        return []
+    return _git_paths_nul(repo, ["diff", "--cached", "--name-only", "-z"], checked)
+
+
+def stage_publish_paths(repo: Path, paths: Iterable[str]) -> list[str]:
+    """Stage only the exact eligible Publish paths and return those with staged diffs."""
+    eligible = publish_stage_paths(repo, paths)
+    if not eligible:
+        return []
+    tracked_in_index = set(_git_paths_nul(repo, ["ls-files", "-z"], eligible))
+    tracked_in_head = set(_git_paths_nul(repo, ["ls-tree", "-r", "--name-only", "-z", "HEAD"], eligible))
+    to_add = [
+        p
+        for p in eligible
+        if ((repo / p).is_file() and not (repo / p).is_symlink()) or p in tracked_in_index
+    ]
+    if to_add:
+        run_git(
+            repo,
+            ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            input="\0".join(to_add) + "\0",
+            check=True,
+        )
+    to_add_set = set(to_add)
+    to_check = [p for p in eligible if p in to_add_set or p in tracked_in_head]
+    return staged_changes_for_paths(repo, to_check)
+
+
+def commit_staged_paths(repo: Path, paths: list[str], message: str) -> None:
+    """Commit only the specified paths via `--only`, preserving unrelated staged changes."""
+    result = run_git(
+        repo,
+        [
+            "--literal-pathspecs",
+            "commit",
+            "--only",
+            "-m",
+            message,
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        input="\0".join(paths) + "\0",
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise SyncError(git_error_message(["commit"], result))
 
 
 def classify_file(item: dict[str, Any], stored_hash: str | None) -> str:
@@ -5157,18 +5237,18 @@ def publish_changes(
             published.append("hypr/bindings.lua")
     merged_there = write_merged_files(ctx, repo, merges, state.get("file_hashes") or {}, "publish")
     published.extend(merged_there)
-    plugin_list_ids = publish_plugin_list(ctx, repo, list_rows)
+    plugin_list_ids, removed_vendored_paths = publish_plugin_list(ctx, repo, list_rows)
 
     strip_plugin_git_dirs(repo)
 
     ensure_git_identity(repo)
-    managed = managed_repo_paths(repo)
-    if managed:
-        # A scoped add, never a bare `git add -A`: the pathspec is the guard,
-        # and it still stages deletions of tracked files under those paths.
-        run_git(repo, ["add", "-A", "--", *managed], check=True)
+    candidate_paths = [MARKER_NAME, *published]
+    if plugin_list_ids:
+        candidate_paths.append(PLUGIN_LIST_REL)
+        candidate_paths.extend(removed_vendored_paths)
+    to_commit = stage_publish_paths(repo, candidate_paths)
     committed = False
-    if has_staged_changes(repo):
+    if to_commit:
         host = socket.gethostname()
         removed_set = set(removed)
         listed = "\n".join(f"- {'removed ' if p in removed_set else ''}{p}" for p in published[:30])
@@ -5177,9 +5257,7 @@ def publish_changes(
         if plugin_list_ids:
             listed = "\n".join(filter(None, [listed] + [f"- {PLUGIN_LIST_REL}: {pid}" for pid in plugin_list_ids]))
         message = args.message or f"Sync config from {host}\n\n{listed}\n"
-        result = run_git(repo, ["commit", "-m", message], timeout=30)
-        if result.returncode != 0:
-            raise SyncError(git_error_message(["commit"], result))
+        commit_staged_paths(repo, to_commit, message)
         committed = True
 
     pushed = False
