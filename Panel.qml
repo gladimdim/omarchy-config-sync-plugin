@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -15,10 +16,10 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color accent: Color.accent
-  readonly property color urgent: Color.urgent
-  readonly property color muted: Color.muted
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: Commons.Color.urgent
+  readonly property color muted: Commons.Color.muted
   readonly property color dim: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.65)
   readonly property color cardBg: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.05)
   readonly property color cardBorder: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.12)
@@ -885,7 +886,7 @@ Panel {
     radius: 4
     color: root.stateColor
     border.width: 1
-    border.color: root.bar ? root.bar.background : Color.background
+    border.color: root.bar ? root.bar.background : Commons.Color.background
     anchors.right: parent.right
     anchors.top: parent.top
     anchors.rightMargin: 1
@@ -1242,7 +1243,7 @@ Panel {
           anchors.centerIn: parent
           width: Math.min(parent.width - Style.space(24), Style.space(360))
           implicitHeight: confirmCol.implicitHeight + Style.space(28)
-          color: Color.popups.background
+          color: Commons.Color.popups.background
           borderSpec: Border.flat(root.accent, Style.normalBorderWidth)
           radius: Style.cornerRadius
           padding: Style.space(16)
@@ -2741,7 +2742,7 @@ Panel {
                 radius: 4
                 anchors.verticalCenter: parent.verticalCenter
                 visible: catRowBox.pickable
-                color: catRowBox.included ? root.accent : Color.background
+                color: catRowBox.included ? root.accent : Commons.Color.background
                 border.width: 2
                 border.color: root.foreground
 
@@ -2749,7 +2750,7 @@ Panel {
                   textFormat: Text.PlainText
                   anchors.centerIn: parent
                   text: catRowBox.included ? "✓" : ""
-                  color: Color.background
+                  color: Commons.Color.background
                   font.family: root.fontFamily
                   font.pixelSize: 18
                   font.bold: true
@@ -3131,7 +3132,7 @@ Panel {
             radius: 4
             anchors.verticalCenter: parent.verticalCenter
             visible: rowBox.pickable
-            color: rowBox.included ? root.accent : Color.background
+            color: rowBox.included ? root.accent : Commons.Color.background
             border.width: 2
             border.color: root.foreground
 
@@ -3139,7 +3140,7 @@ Panel {
               textFormat: Text.PlainText
               anchors.centerIn: parent
               text: rowBox.included ? "✓" : ""
-              color: Color.background
+              color: Commons.Color.background
               font.family: root.fontFamily
               font.pixelSize: 18
               font.bold: true
@@ -3357,7 +3358,7 @@ Panel {
             textFormat: Text.PlainText
             anchors.centerIn: parent
             text: pickRoot.checked ? "✓" : ""
-            color: Color.background
+            color: Commons.Color.background
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
             font.bold: true
